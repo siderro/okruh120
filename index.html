@@ -1,0 +1,3083 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Okruh 88 – mockup</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  body { display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; }
+</style>
+</head>
+<body>
+<canvas id="c" width="320" height="200"></canvas>
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Obrazovka: 320×200 indexovaný buffer (jako VGA mód 13h), paleta 16 barev
+// ---------------------------------------------------------------------------
+const W = 320, H = 200, CX = W / 2;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const img = ctx.createImageData(W, H);
+const out = new Uint32Array(img.data.buffer);
+const buf = new Uint8Array(W * H);
+
+// role barev v paletě (paleta se dá vyměnit, role zůstávají)
+const BLACK = 0, NAVY = 1, BLUE = 2, SKY = 3, HAZE = 4, DGREEN = 5, GREEN = 6, LGREEN = 7,
+      ASPH_D = 8, ASPH = 9, GREY = 10, WHITE = 11, RED = 12, YELLOW = 13, BROWN = 14, ORANGE = 15;
+
+const PALETTES = {
+  DEN:    ['#0c0b16', '#1f2a4f', '#3b5ea6', '#79a8de', '#c4dcef', '#24401f', '#3f6b2b', '#79a53f',
+           '#3c3c46', '#5d5d68', '#9b9ba6', '#efeee4', '#b3262b', '#e6b337', '#6e4528', '#d98b55'],
+  SOUMRAK:['#0b0712', '#2a1838', '#5b2d5c', '#c0506a', '#f2a46a', '#1c2618', '#304226', '#5a6a30',
+           '#2e2a36', '#4a4452', '#857a88', '#f4e6cc', '#c02a36', '#f2c04a', '#5a3424', '#e07a4a'],
+  ZIMA:   ['#0a0c12', '#26304a', '#5a6f96', '#a6bcd8', '#e4ecf4', '#2c3a3a', '#d4dee4', '#eef3f6',
+           '#3a3e48', '#5c606c', '#9aa0ac', '#f6f8fa', '#a8242c', '#e0b040', '#5a4434', '#c88a62'],
+  POUST:  ['#120c08', '#3a2a2a', '#5a8ab8', '#9cc4dc', '#f0dcb0', '#4a6a34', '#c89858', '#d8b070',
+           '#5a5048', '#7a6e62', '#aaa090', '#f4eedc', '#b8302a', '#f0c040', '#8a5a34', '#e09050'],
+  NOC:    ['#05040a', '#0c1028', '#121a40', '#2a2a5a', '#3a2850', '#0a140e', '#141c18', '#1e2a22',
+           '#1a1a22', '#2a2a34', '#5a5a6a', '#e8e8f0', '#c8202a', '#ffd040', '#3a2a20', '#ff7a30'],
+  VENKOV: ['#0e0c10', '#2a3550', '#4a6a9a', '#8fb0d8', '#d4dfe6', '#2f4f24', '#4f7f2e', '#8cb84a',
+           '#4a4a50', '#6a6a70', '#a8a8ae', '#f2f0e6', '#b8402c', '#e8cc3a', '#7a5232', '#d8743a'],
+  CGA:    ['#000000', '#000000', '#55ffff', '#55ffff', '#ffffff', '#000000', '#ff55ff', '#55ffff',
+           '#000000', '#000000', '#55ffff', '#ffffff', '#ff55ff', '#ffffff', '#ff55ff', '#ff55ff'],
+  JANTAR: ['#000000', '#1a0c00', '#4a2600', '#7a4000', '#b06000', '#2a1600', '#5a3000', '#7a4200',
+           '#1e1000', '#3a2000', '#9a5400', '#ffb040', '#d07000', '#ffc860', '#3a2000', '#e08a20'],
+};
+const PAL_NAMES = Object.keys(PALETTES);
+let palIdx = 0;
+
+// prostředí: paleta, sprite u trati, barvy paralaxních vrstev [a, b, dither, čepice]
+const Q = new URLSearchParams(location.search);
+const STILL = Q.has('still');
+const SIM = Q.has('sim');   // ladění: autopilot jede závod s plnou mechanikou motoru
+const ENVS = {
+  venkov:         { pal: 'VENKOV',  rural: true, season: 'jaro', name: 'JARO VE STŘEDOHOŘÍ' },
+  venkov_soumrak: { pal: 'SOUMRAK', rural: true, season: 'leto', name: 'LETNÍ SOUMRAK' },
+  venkov_zima:    { pal: 'ZIMA',    rural: true, season: 'zima', name: 'ZIMA NA VSI' },
+  venkov_noc:     { pal: 'NOC',     rural: true, night: true, stars: true, season: 'jaro', name: 'NOC NA VSI' },
+  les:     { pal: 'DEN',     deco: 'tree' },
+  soumrak: { pal: 'SOUMRAK', deco: 'tree' },
+  zima:    { pal: 'ZIMA',    deco: 'tree' },
+  poust:   { pal: 'POUST',   deco: 'cactus', layers: [[15, 4, 8], [14, 15, 6], [14, 14, 0]], noCap: true },
+  noc:     { pal: 'NOC',     deco: 'lamp', city: true, stars: true, noCap: true },
+  cga:     { pal: 'CGA',     deco: 'tree' },
+  jantar:  { pal: 'JANTAR',  deco: 'tree' },
+};
+const ENV = ENVS[Q.get('env')] || ENVS.venkov;
+const RURAL = !!ENV.rural;
+const CARS = {
+  skoda: { gears: [0, 11, 19, 28, 40], acc: 4.6, vmax: 41, eye: 1.15, wheelTurn: 2.2 },
+  f1:    { gears: [0, 22, 35, 47, 58, 68, 80], acc: 14, vmax: 90, eye: 1.1, wheelTurn: 1.7 },
+};
+const CAR_ID = CARS[Q.get('car')] ? Q.get('car') : 'skoda';
+const CAR = CARS[CAR_ID];
+// laky Škody 120 (přibližné odstíny dobových barev)
+const PAINTS = {
+  bila:       ['Bílá 1001', '#e8e6dc'],
+  bezova:     ['Béžová 2040', '#d6c49c'],
+  saharska:   ['Žluť saharská 6036', '#e2b02c'],
+  oranzova:   ['Oranžová 7260', '#dc6a26'],
+  sipkova:    ['Červeň šípková 8125', '#b02626'],
+  mahagon:    ['Červeň mahagonová 8855', '#6a1e24'],
+  tabakova:   ['Tabáková 2290', '#7a5636'],
+  olivova:    ['Zeleň olivová 5122', '#5c6a32'],
+  agave:      ['Zeleň agave 5179', '#5a8a6c'],
+  bledemodra: ['Bledě modrá 4025', '#98b6cc'],
+  kosmicka:   ['Modř kosmická 4633', '#24365e'],
+  cerna:      ['Černá 1999', '#18181c'],
+};
+// indexy 16–17 = lak hráče (světlý, stín), 18–20 = laky soupeřů
+const PAINT = 16, PAINT_D = 17, OPP_PAINTS = [18, 19, 20, 21, 22], TREE_G = 23, TREE_D = 24;
+let PAINT_ID = PAINTS[Q.get('paint')] ? Q.get('paint') : 'olivova';
+const pal = new Uint32Array(32);
+const hexToAbgr = (hex, k = 1) => {
+  const n = parseInt(hex.slice(1), 16), r = (n >> 16) * k, g = ((n >> 8) & 255) * k, b = (n & 255) * k;
+  return 0xff000000 | (Math.round(b) << 16) | (Math.round(g) << 8) | Math.round(r);
+};
+function setPaints() {
+  pal[PAINT] = hexToAbgr(PAINTS[PAINT_ID][1]);
+  pal[PAINT_D] = hexToAbgr(PAINTS[PAINT_ID][1], 0.62);
+  const others = Object.keys(PAINTS).filter(k => k !== PAINT_ID);
+  OPP_PAINTS.forEach((ix, k) => { pal[ix] = hexToAbgr(PAINTS[others[(k * 2 + 1) % others.length]][1]); });
+  pal[TREE_G] = hexToAbgr('#3c9c3a');   // vonný stromeček
+  pal[25] = hexToAbgr('#e8a412'); pal[26] = hexToAbgr('#f2f0e8'); pal[27] = hexToAbgr('#1c2a8a');   // VB
+  pal[TREE_D] = hexToAbgr('#1f5e24');
+}
+setPaints();
+function setPalette(i) {
+  palIdx = i;
+  PALETTES[PAL_NAMES[i]].forEach((hex, k) => {
+    const n = parseInt(hex.slice(1), 16);
+    pal[k] = 0xff000000 | ((n & 0xff) << 16) | (n & 0xff00) | (n >> 16);
+  });
+}
+setPalette(PAL_NAMES.indexOf(ENV.pal));
+
+// ---------------------------------------------------------------------------
+// Rasterizace s ditheringem (Bayer 4×4). Výplň = barva a, barva b, úroveň 0–16.
+// ---------------------------------------------------------------------------
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+function hspan(y, x0, x1, a, b, l) {
+  if (y < 0 || y >= H) return;
+  if (x0 < 0) x0 = 0;
+  if (x1 > W - 1) x1 = W - 1;
+  if (x0 > x1) return;
+  const row = y * W;
+  if (l <= 0) { buf.fill(a, row + x0, row + x1 + 1); return; }
+  if (l >= 16) { buf.fill(b, row + x0, row + x1 + 1); return; }
+  const br = (y & 3) << 2;
+  for (let x = x0; x <= x1; x++) buf[row + x] = BAYER[br | (x & 3)] < l ? b : a;
+}
+
+function rect(x, y, w, h, a, b = a, l = 0) {
+  for (let j = y; j < y + h; j++) hspan(j, x, x + w - 1, a, b, l);
+}
+
+// konvexní polygon, p = [x0,y0,x1,y1,...]
+function fillPoly(p, a, b = a, l = 0) {
+  const n = p.length >> 1;
+  let minY = 1e9, maxY = -1e9;
+  for (let i = 0; i < n; i++) {
+    const y = p[2 * i + 1];
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const y0 = Math.max(0, Math.ceil(minY - 0.5)), y1 = Math.min(H - 1, Math.floor(maxY - 0.5));
+  if (y0 > y1) { // tenčí než pixel – nakresli aspoň jeden řádek
+    const yy = Math.round(minY);
+    if (yy < 0 || yy >= H) return;
+    let xl = 1e9, xr = -1e9;
+    for (let i = 0; i < n; i++) { const x = p[2 * i]; if (x < xl) xl = x; if (x > xr) xr = x; }
+    hspan(yy, Math.round(xl), Math.round(xr), a, b, l);
+    return;
+  }
+  for (let y = y0; y <= y1; y++) {
+    const sy = y + 0.5;
+    let xl = 1e9, xr = -1e9;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const ax = p[2 * i], ay = p[2 * i + 1], bx = p[2 * j], by = p[2 * j + 1];
+      if ((ay <= sy && by > sy) || (by <= sy && ay > sy)) {
+        const x = ax + (sy - ay) * (bx - ax) / (by - ay);
+        if (x < xl) xl = x;
+        if (x > xr) xr = x;
+      }
+    }
+    if (xl <= xr) {
+      const x0 = Math.floor(xl + 0.5);
+      let x1 = Math.floor(xr - 0.5);
+      if (x1 < x0) x1 = x0;
+      hspan(y, x0, x1, a, b, l);
+    }
+  }
+}
+
+function bar(x1, y1, x2, y2, t, c) {
+  const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len * t / 2, ny = dx / len * t / 2;
+  fillPoly([x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny], c);
+}
+
+// ---------------------------------------------------------------------------
+// Bitmapové písmo 3×5
+// ---------------------------------------------------------------------------
+const FONT = {};
+(`0 111101101101111|1 010110010010111|2 111001111100111|3 111001111001111|4 101101111001001|` +
+ `5 111100111001111|6 111100111101111|7 111001010010010|8 111101111101111|9 111101111001111|` +
+ `A 010101111101101|B 110101110101110|C 011100100100011|D 110101101101110|E 111100110100111|` +
+ `F 111100110100100|G 011100101101011|H 101101111101101|I 111010010010111|J 001001001101010|` +
+ `K 101101110101101|L 100100100100111|M 101111111101101|N 110101101101101|O 010101101101010|` +
+ `P 110101110100100|Q 010101101110011|R 110101110101101|S 011100010001110|T 111010010010010|` +
+ `U 101101101101111|V 101101101101010|W 101101111111101|X 101101010101101|Y 101101010010010|` +
+ `Z 111001010100111|: 000010000010000|/ 001001010100100|. 000000000000010|- 000000111000000|` +
+ `= 000111000111000|' 010010000000000|< 001010100010001|> 100010001010100|! 010010010000010|` +
+ `( 010100100100010|) 010001001001010|, 000000000010100|% 101001010100101|° 010101010000000`).split('|').forEach(e => { FONT[e[0]] = e.slice(2); });
+
+function glyphs(s, x, y, c, sc) {
+  for (const ch of s.normalize('NFD')) {
+    if (ch === '\u0301') { rect(x - 4 * sc + 2 * sc, y - 2 * sc, sc, sc, c); continue; }               // čárka
+    if (ch === '\u030c') { rect(x - 4 * sc, y - 2 * sc, sc, sc, c); rect(x - 4 * sc + 2 * sc, y - 2 * sc, sc, sc, c);
+                           rect(x - 4 * sc + sc, y - sc, sc, sc, c); continue; }                          // háček
+    if (ch === '\u030a') { rect(x - 4 * sc + sc, y - 2 * sc, sc, sc, c); continue; }                   // kroužek
+    if (/[\u0300-\u036f]/.test(ch)) continue;
+    const g = FONT[ch];
+    if (g) for (let r = 0; r < 5; r++) for (let q = 0; q < 3; q++)
+      if (g[r * 3 + q] === '1') rect(x + q * sc, y + r * sc, sc, sc, c);
+    x += 4 * sc;
+  }
+}
+function text(s, x, y, c, sc = 1, shadow = BLACK) {
+  s = String(s).toUpperCase();
+  if (shadow !== null) glyphs(s, x + sc, y + sc, shadow, sc);
+  glyphs(s, x, y, c, sc);
+}
+const textW = (s, sc = 1) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').length * 4 * sc - sc;
+
+// ---------------------------------------------------------------------------
+// Pixel-art sprity ('.' = průhledná, hex znak = index barvy)
+// ---------------------------------------------------------------------------
+function sprite(rows, wpp = 1) {
+  const h = rows.length, w = Math.max(...rows.map(r => r.length)), d = new Uint8Array(w * h).fill(255);
+  const EXT = { Y: 25, Z: 26, P: 27 };
+  rows.forEach((r, y) => { for (let x = 0; x < r.length; x++) if (r[x] !== '.') d[y * w + x] = EXT[r[x]] ?? parseInt(r[x], 16); });
+  return { w, h, d, wpp };
+}
+const mirrorRows = rows => rows.map(r => r.split('').reverse().join(''));
+
+const SPR_TREE = sprite([
+  '....5....',
+  '...565...',
+  '...555...',
+  '..56565..',
+  '..55655..',
+  '.5655565.',
+  '..55555..',
+  '.5565655.',
+  '556555565',
+  '.5556555.',
+  '556555655',
+  '555565555',
+  '....e....',
+  '....e....',
+], 0.9);
+const SPR_BUSH = sprite([
+  '..565..',
+  '.56556.',
+  '5655565',
+  '5556555',
+], 0.5);
+const CHEVRON = [
+  '00000000',
+  '0dddddd0',
+  '0d0ddd d0'.replace(' ', ''),
+  '0dd0ddd0',
+  '0ddd0dd0',
+  '0dd0ddd0',
+  '0d0dddd0',
+  '0dddddd0',
+  '00000000',
+  '...aa...',
+  '...aa...',
+];
+const SPR_CHEV_L = sprite(CHEVRON, 0.25);
+const SPR_CHEV_R = sprite(mirrorRows(CHEVRON), 0.25);
+const SPR_CACTUS = sprite([
+  '...55...',
+  '..5555..',
+  '..5555.5',
+  '5.5555.5',
+  '5.555555',
+  '5.5555..',
+  '555555..',
+  '..5555..',
+  '..5555..',
+  '..5555..',
+  '..5555..',
+], 0.7);
+const LAMP = ['ddda.', '....a', '....a', '....a', '....a', '....a', '....a', '....a',
+              '....a', '....a', '....a', '....a', '....a', '...aa'];
+const SPR_LAMP_R = sprite(LAMP, 0.65);
+const SPR_LAMP_L = sprite(mirrorRows(LAMP), 0.65);
+const SPR_BOARD = sprite([
+  'cccccccccccccccccccc',
+  'cbbbbbbbbbbbbbbbbbbc',
+  'cbddddbb0bb0bddddbbc',
+  'cbddddbb0bb0bddddbbc',
+  'cbbbbbbbb00bbbbbbbbc',
+  'cccccccccccccccccccc',
+  '...a............a...',
+  '...a............a...',
+  '...a............a...',
+], 0.45);
+const SPR_CAR = sprite([
+  '..cccccccccccccccc..',
+  '..c00000000000000c..',
+  '........cccc........',
+  '00000..cccccc..00000',
+  '00000.cc0bb0cc.00000',
+  '00000cccccccccc00000',
+  '00000ccc9999ccc00000',
+  '00000.cccccccc.00000',
+  '00000...0000...00000',
+], 0.1);
+SPR_CAR.key = RED;
+// Škoda 120 zezadu: zadní okno, motorové víko se žaluziemi, koncová světla, SPZ, nárazník
+const SPR_SEDAN = sprite([
+  '......ffffffffffff......',
+  '.....f333333333333f.....',
+  '.....f333333333333f.....',
+  '....f33333333333333f....',
+  '....f33333333333333f....',
+  '...f3333333333333333f...',
+  '..ffffffffffffffffffff..',
+  '..ff0a0a0a0a0a0a0a0aff..',
+  '.fffa0a0a0a0a0a0a0a0fff.',
+  '.fff0a0a0a0a0a0a0a0afff.',
+  '.ffffffffffffffffffffff.',
+  'ffffffffffffffffffffffff',
+  'fcccdffffffffffffffdcccf',
+  'fcccdfffffbbbbfffffdcccf',
+  'fcccdfffffb00bfffffdcccf',
+  'aaaaaaaaaaaaaaaaaaaaaaaa',
+  '.0000000000000000000000.',
+  '.0000..............0000.',
+], 0.068);
+SPR_SEDAN.key = ORANGE;
+// Škoda 120 zepředu a z boku – textury stěn „krabice" auta
+const SPR_FRONT = sprite([
+  '......ffffffffffff......',
+  '.....f333333333333f.....',
+  '.....f333333333333f.....',
+  '....f33333333333333f....',
+  '....f33333333333333f....',
+  '...f3333333333333333f...',
+  '..ffffffffffffffffffff..',
+  '.ffffffffffffffffffffff.',
+  '.ffffffffffaaffffffffff.',
+  'ffffffffffffffffffffffff',
+  'fbbbb00000000000000bbbbf',
+  'fbbbb0a0a0a0a0a0a0abbbbf',
+  'fddffffffffffffffffffddf',
+  'ffffffffffffffffffffffff',
+  'aaaaaaaaaaaaaaaaaaaaaaaa',
+  '.ffffffffffffffffffffff.',
+  '.0000000000000000000000.',
+  '.000................000.',
+]);
+SPR_FRONT.key = ORANGE;
+const SPR_SIDE = sprite([
+  '....................ffffffffffffffffffffff..................',
+  '..................f33333333333f333333333333f................',
+  '................f3333333333333f33333333333333f..............',
+  '..............f333333333333333f3333333333333333f............',
+  '......fa0a0a0a0aff0fffffffffff0ffffffffffffff0ffffffff......',
+  '...fffffffffffffff0fffffffffff0ffffffffffffff0fffffffffff...',
+  'ccffffffffffffffff0ffffffffaaf0fffffffffffaaf0fffffffffffffb',
+  'ccffffffffffffffff0fffffffffff0ffffffffffffff0ffffffffffffdb',
+  'ccffffffffffffffff0fffffffffff0ffffffffffffff0ffffffffffffdd',
+  'faaaaaaaaaaaaaaaaa0aaaaaaaaaaa0aaaaaaaaaaaaaa0aaaaaaaaaaaaaf',
+  'aaaffffffff00000ff0fffffffffff0ffffffffffffff000000ffffffaaa',
+  'aaaffffff0000000000fffffffffff0fffffffffffff000000000ffffaaa',
+  'fffffffff0000000000fffffffffff0fffffffffffff000000000fffffff',
+  'ffffffff00000a00000ffffffffffffffffffffffff00000a00000ffffff',
+  '........0000aaa0000........................0000aaa0000......',
+  '........0000aaa0000........................0000aaa0000......',
+  '........00000a00000........................00000a00000......',
+  '.........000000000..........................000000000.......',
+]);
+SPR_SIDE.key = ORANGE;
+
+// policejní Škoda 120 VB: žlutá, bílé dveře s nápisem VB, bílé přední víko, modrý majáček
+const SPR_VB_REAR = sprite([
+  '..........PPPP..........',
+  '..........PPPP..........',
+  '.........000000.........',
+  '......YYYYYYYYYYYY......',
+  '.....Y333333333333Y.....',
+  '.....Y333333333333Y.....',
+  '....Y33333333333333Y....',
+  '....Y33333333333333Y....',
+  '...Y3333333333333333Y...',
+  '..YYYYYYYYYYYYYYYYYYYY..',
+  '..YY0a0a0a0a0a0a0a0aYY..',
+  '.YYYa0a0a0a0a0a0a0a0YYY.',
+  '.YYY0a0a0a0a0a0a0a0aYYY.',
+  '.YYYYYYYYYYYYYYYYYYYYYY.',
+  'YYYYYYYYYYYYYYYYYYYYYYYY',
+  'YcccdYYYYYYYYYYYYYYdcccY',
+  'YcccdYYYYYbbbbYYYYYdcccY',
+  'YcccdYYYYYb00bYYYYYdcccY',
+  'aaaaaaaaaaaaaaaaaaaaaaaa',
+  '.0000000000000000000000.',
+  '.0000..............0000.',
+]);
+SPR_VB_REAR.key = -1;
+const SPR_VB_FRONT = sprite([
+  '..........PPPP..........',
+  '..........PPPP..........',
+  '.........000000.........',
+  '......YYYYYYYYYYYY......',
+  '.....Y333333333333Y.....',
+  '.....Y333333333333Y.....',
+  '....Y33333333333333Y....',
+  '....Y33333333333333Y....',
+  '...Y3333333333333333Y...',
+  '..ZZZZZZZZZZZZZZZZZZZZ..',
+  '.ZZZZZZZZZZZZZZZZZZZZZZ.',
+  '.ZZZZZZZZZZaaZZZZZZZZZZ.',
+  'YYYYYYYYYYYYYYYYYYYYYYYY',
+  'Ybbbb00000000000000bbbbY',
+  'Ybbbb0a0a0a0a0a0a0abbbbY',
+  'YddYYYYYYYYYYYYYYYYYYddY',
+  'YYYYYYYYYYYYYYYYYYYYYYYY',
+  'aaaaaaaaaaaaaaaaaaaaaaaa',
+  '.YYYYYYYYYYYYYYYYYYYYYY.',
+  '.0000000000000000000000.',
+  '.000................000.',
+]);
+SPR_VB_FRONT.key = -1;
+const SPR_VB_SIDE_R = sprite([
+  '.............................PPPP...........................',
+  '.............................PPPP...........................',
+  '............................000000..........................',
+  '....................YYYYYYYYYYYYYYYYYYYYYY..................',
+  '..................Y33333333333Y333333333333Y................',
+  '................Y3333333333333Y33333333333333Y..............',
+  '..............Y333333333333333Y3333333333333333Y............',
+  '......Ya0a0a0a0aYY0ZZZZZZZZZZZ0ZZZZZZZZZZZZZZ0YYYYYYYY......',
+  '...YYYYYYYYYYYYYYY0ZZZZZZZZZZZ0ZZZZZZZZZZZZZZ0YYYYYYYYYYY...',
+  'ccYYYYYYYYYYYYYYYY0ZZ0ZZZ0ZaaZ0ZZZ0000ZZZZaaZ0YYYYYYYYYYYYYb',
+  'ccYYYYYYYYYYYYYYYY0ZZ0ZZZ0ZZZZ0ZZZ0ZZZ0ZZZZZZ0YYYYYYYYYYYYdb',
+  'ccYYYYYYYYYYYYYYYY0ZZ0ZZZ0ZZZZ0ZZZ0000ZZZZZZZ0YYYYYYYYYYYYdd',
+  'Yaaaaaaaaaaaaaaaaa0ZZZ0Z0ZZZZZ0ZZZ0ZZZ0ZZZZZZ0aaaaaaaaaaaaaY',
+  'aaaYYYYYYYY00000YY0ZZZ0Z0ZZZZZ0ZZZ0ZZZ0ZZZZZZ000000YYYYYYaaa',
+  'aaaYYYYYY0000000000ZZZZ0ZZZZZZ0ZZZ0000ZZZZZZ000000000YYYYaaa',
+  'YYYYYYYYY0000000000ZZZZZZZZZZZ0ZZZZZZZZZZZZZ000000000YYYYYYY',
+  'YYYYYYYY00000a00000YYYYYYYYYYYYYYYYYYYYYYYY00000a00000YYYYYY',
+  '........0000aaa0000........................0000aaa0000......',
+  '........0000aaa0000........................0000aaa0000......',
+  '........00000a00000........................00000a00000......',
+  '.........000000000..........................000000000.......',
+]);
+SPR_VB_SIDE_R.key = -1;
+const SPR_VB_SIDE_L = sprite([
+  '...........................PPPP.............................',
+  '...........................PPPP.............................',
+  '..........................000000............................',
+  '..................YYYYYYYYYYYYYYYYYYYYYY....................',
+  '................Y333333333333Y33333333333Y..................',
+  '..............Y33333333333333Y3333333333333Y................',
+  '............Y3333333333333333Y333333333333333Y..............',
+  '......YYYYYYYY0ZZZZZZZZZZZZZZ0ZZZZZZZZZZZ0YYa0a0a0a0aY......',
+  '...YYYYYYYYYYY0ZZZZZZZZZZZZZZ0ZZZZZZZZZZZ0YYYYYYYYYYYYYYY...',
+  'bYYYYYYYYYYYYY0Za0ZZZ0ZZZZZZZ00000ZZZZZZZ0YYYYYYYYYYYYYYYYcc',
+  'bdYYYYYYYYYYYY0ZZ0ZZZ0ZZZZZZZ00ZZZ0ZZZZZZ0YYYYYYYYYYYYYYYYcc',
+  'ddYYYYYYYYYYYY0ZZ0ZZZ0ZZZZZZZ00000ZZZZZZZ0YYYYYYYYYYYYYYYYcc',
+  'Yaaaaaaaaaaaaa0ZZZ0Z0ZZZZZZZZ00ZZZ0ZZZZZZ0aaaaaaaaaaaaaaaaaY',
+  'aaaYYYYYY000000ZZZ0Z0ZZZZZZZZ00ZZZ0ZZZZZZ0YY00000YYYYYYYYaaa',
+  'aaaYYYY000000000ZZZ0ZZZZZZZZZ00000ZZZZZZZ0000000000YYYYYYaaa',
+  'YYYYYYY000000000ZZZZZZZZZZZZZ0ZZZZZZZZZZZ0000000000YYYYYYYYY',
+  'YYYYYY00000a00000YYYYYYYYYYYYYYYYYYYYYYYY00000a00000YYYYYYYY',
+  '......0000aaa0000........................0000aaa0000........',
+  '......0000aaa0000........................0000aaa0000........',
+  '......00000a00000........................00000a00000........',
+  '.......000000000..........................000000000.........',
+]);
+SPR_VB_SIDE_L.key = -1;
+// tribuna – generovaný „dav" z náhodných pixelů
+const SPR_STAND = (() => {
+  const rnd = mulberry(7), rows = [];
+  rows.push('a'.repeat(32));
+  rows.push('a' + '8'.repeat(30) + 'a');
+  for (let r = 0; r < 8; r++) {
+    let s = 'a';
+    for (let x = 0; x < 30; x++) s += (r & 1) ? '9' : '0123456789abcdef'[[11, 12, 13, 15, 3, 10, 14][Math.floor(rnd() * 7)]];
+    rows.push(s + 'a');
+  }
+  rows.push('a'.repeat(32));
+  rows.push('a..............................a');
+  rows.push('a..............................a');
+  return sprite(rows, 0.6);
+})();
+
+// --- český venkov ---
+// 'W' = omítka (v noci šedá), 'w' = okno (v noci rozsvícené)
+const village = rows => rows.map(r => r.replace(/W/g, ENV.night ? 'a' : 'b').replace(/w/g, ENV.night ? 'd' : '0'));
+// --- detailní budovy, stromy a objekty českého venkova (generováno z tvarů, viz gen/sprites.py) ---
+const R_STATEK = [
+  '...................bbb..................',
+  '...................bbb..................',
+  '..................bWWWb.................',
+  '.................bWWWWWb................',
+  '.................bWWWWWb................',
+  '.................bWWWWWb................',
+  '..............bbbbbbbbbbbb..............',
+  '..............cbWWWWWWWWWb..............',
+  '.............ccbWWbWWbWWWbc.............',
+  '............cbbWWWbeebWWWWbc............',
+  '..........cbbWWWWWbeebWWWWWWbc..........',
+  '.........cbWWWWWWWbeebWWWWWWWWb.........',
+  '........bbbbbbbbbbbbbbbbbbbbbbbbb.......',
+  '.......cbWWWbbbWWWWWWWWWWbbbWWWWb.......',
+  '.....cccbWWWbwbWWWWWWWWWWbwbWWWWbcc.....',
+  '....cccWbWWWbwbWWWWWWWWWWbwbWWWbbccc....',
+  '...ccWbWWWWWbbbWWWWWWWWWWbbbWWWWWWbcc...',
+  '..ccbWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWbc..',
+  'ccbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbcc',
+  'cccWbWWWWWWWWWWbWWWWWWWWbWWWWWWWWWWWbccc',
+  'ccbWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWbc',
+  'cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc',
+  '.WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW.',
+  '.WWWbbbbbbbbbWWWWWWWWWWWWWWbbbbbbbbbWWW.',
+  '.WWWWbbbbbbbWWWWbbbbbbbbWWWWbbbbbbbWWWW.',
+  '.WWWWbwwbwwbWWWWWWWWWWWWWWWWbwwbwwbWWWW.',
+  '.WWWWbwwbwwbWWWWWWbbbbWWWWWWbwwbwwbWWWW.',
+  '.WWWWbbbbbbbWWWWWWbWWbWWWWWWbbbbbbbWWWW.',
+  '.WWWWbwwbwwbWWWWWWbbbbWWWWWWbwwbwwbWWWW.',
+  '.WWWWbwwbwwbWWWWWWWWWWWWWWWWbwwbwwbWWWW.',
+  '.WWWWbbbbbbbWWWWWWWWWWWWWWWWbbbbbbbWWWW.',
+  '.WWWbbbbbbbbbWWWWWWWWWWWWWWbbbbbbbbbWWW.',
+  '.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.',
+  '.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.',
+];
+const R_VRATA = [
+  '....................................',
+  '................bb..................',
+  '................bb..................',
+  'cccccccccccccccccccccccccccccccccccc',
+  'cccccccccccccccccccccccccccccccccccc',
+  'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+  'WWWWWWWWWWbbb00bbbWWWWWWWWWWWWWWWWWW',
+  'WWWWWWW8Wb8ee00e8eb8WWWWWWWWWWWWWWWW',
+  'WWWWWWW8be8ee00e8ee8WWWWWWWWWWWWWWWW',
+  'WWWWWWW8ee8ee00e8ee8bWWWWWWWWWWWWWWW',
+  'WWWWWWW8ee8ee00e8ee8bWWWWWWWWWWWWWWW',
+  'WWWWWWb8ee8ee00e8ee8ebWWWbbbbbbbWWWW',
+  'WWWWWWb8ee8ee00e8ee8ebWWWbeeeeebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeeebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeeebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeeebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeaebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeeebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeeebWWWW',
+  'WWWWWbe8ee8ee00e8ee8eebWWbeeeeebWWWW',
+  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+];
+const R_SUMPERAK = [
+  '............................................',
+  '............................................',
+  '99999999999999999999999999999999999999999999',
+  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  '4a4aaaaaa444aa44a94aeeeeeeeeeeeeeeeeeeeeeeea',
+  'aa9a4a9aaaaaaaaaaaabe8e8e8e8e8e8e8e8e8e8e8e4',
+  'aa49a4aa44aa4aaaaab0b8e8e8e8e8e8e8e8e8e8e8ea',
+  'aaaabbbbbbabbbbbbaabeeeeeeeeeeeeeeeeeeeeeeea',
+  '.a4abwbwwbabwbwwbaababbbbbbbbbbbbbbbbbbbbba.',
+  '.a94bbbbbb4bbbbbbab0bb333b333b333b333b333ba.',
+  '.9aabwbwwbabwbwwbaabab333b333b333b333b333ba.',
+  '.aaabbbbbbabbbbbba9bab333b333b333b333b333ba.',
+  '..494aaaa4aaa4aa4ab0bb333b333b333b333b333b..',
+  '..aaaaaa4aa4444aaaabababbabbabbabbabbabbab..',
+  '..4aaaa4a4aaa44aaaaaaaaaaaaaaaaaaaaaaaaaaa..',
+  '..9aaaa4aaaaaaaa94aaaaa44aa499a4aaaaaaa4aa..',
+  '...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...',
+  '...fffffffffffffffffffaabb94a99aaaa4aa9ba...',
+  '...fffffffffffffffffff449aaeee00eeeaabab9...',
+  '...fffbfffbfffbfbbbbbba4aaaeee00eeeaabbaa...',
+  '...ffb0bfb0bfb0bbwwwwbbaa9a88888888aa4aba...',
+  '...fffbfffbfffbfbwwwwb44999eee00eeeaa4aa9...',
+  '...fffffffffffffbbbbbba9b4aeee00eeea4a4ba...',
+  '...fffffffffffffffffffa9a4a88888888aa4a4a...',
+  '...fffffffffffffffffffba9aaeee00eeeaaaa99...',
+  '...fffffffffffffffffffb4baaeee00eee4aa49a...',
+  '..aa4aabb494baa4aab9aba44ab49aaaaab4494aba..',
+  '..aa94aa9b9b9aab9aa9944b9ba494b49bb499ba9b..',
+  '..4aabaa9abb4ba4a944aaaaaa9a44bbaba9abbab4..',
+  '..bbaaa49ab444b4a9ba44aaa494baababa9baaaaa..',
+];
+const R_KOSTKA = [
+  '.........................0..........',
+  '......................0000000.......',
+  '.........................0..........',
+  '.......................00000........',
+  '............899989998999.0..........',
+  '..........a8aaa8aaa8aaa8a0..........',
+  '.........989998999899989998.........',
+  '.......aa8aaa8aaa8aaa8aaa8aa........',
+  '......998999899989998999899989......',
+  '....aaa8aaa8aaa8aaa8aaa8aaa8aaa.....',
+  '...999899989998999899989998999899...',
+  '.8aaa8aaa8aaa8aaa8aaa8aaa8aaa8aaa8..',
+  '899989998999899989998999899989998999',
+  '.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.',
+  '..a4aaa4aaaaaaa94aaa9aa994aa4a9a9a..',
+  '..9a9aaa9a9a4a4aa4a44aaaaa449aa4a4..',
+  '..9aabbbbbbbbaaaaaaaaaabbbbbbbb44a..',
+  '..9aabeeeeeeb9aaaaaaaaabeeeeeeba99..',
+  '..aaab888888ba4aa444a9ab888888baa4..',
+  '..9a9bwwbwwwb4a49aaaaaabeeeeeebaaa..',
+  '..a4abwwbwwwba4a49444aab888888b99a..',
+  '..4aabbbbbbbbaaa9aaaaaabbbbbbbba9a..',
+  '..4aaaaaaaa9aaa4aaa9aaa4aaaaaaaaaa..',
+  '..aaa4aaaa9a9affffffffa44aa4aa49aa..',
+  '..a9abbbbbbbbaddddddddabbbbbbbbaaa..',
+  '..a94bwwbwwwba9eeeeeeaabeeeeeebaaa..',
+  '..94abbbbbbbb49e3333e4abbbbbbbb4aa..',
+  '..aaabwwbwwwba4e3333eaabwwbwwwbaaa..',
+  '..aaabwwbwwwb44e3333eaabwwbwwwb9aa..',
+  '..9aabbbbbbbb4aeeeeee4abbbbbbbbaa4..',
+  '..9aaaaaaaaaaa9eeeeaeaaa4a4aaaaa44..',
+  '..4aa4aaaa4aa4aeeeeee9aaa4aa4a4aaa..',
+  '..99999999999999999999999999999999..',
+  '..99999999999999999999999999999999..',
+  '............aaaaaaaaaaaa............',
+  '............aaaaaaaaaaaa............',
+];
+const R_ROUBENKA = [
+  '................aa................',
+  '..............99999...............',
+  '.............aaaaaaa..............',
+  '............999999999.............',
+  '...........aaaaaaaaaaaa...........',
+  '..........99999eee999999..........',
+  '.........aaaaa8e8e8aaaaaa.........',
+  '.......999999e8e8e8e899999........',
+  '......aaaaaa8e8bbbbe8eaaaaa.......',
+  '.....999999e8e8bwwbe8e899999......',
+  '....aaaaae8e8e8bwwbe8e8eaaaaaa....',
+  '...99999ee8e8e8bbbbe8e8ee999999...',
+  '..aaaaaeee8e8e8e8e8e8e8eeeaaaaaa..',
+  '.99999eeee8e8e8e8e8e8e8eeeee99999.',
+  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  '888bbbbbbbbbbbbbbbbbbbbbbbbbbbb888',
+  '888eeeeeeeeeeeeeeeeeeeeeeeeeeee888',
+  '..eeeebbbbbbeeeeeeeeeebbbbbbeeee..',
+  '888bbbbwbwwbbbbbbbbbbbbwbwwbbbb888',
+  '888eeebbbbbbe888888eeebbbbbbeee888',
+  '..eeeebwbwwbe8eeee8eeebwbwwbeeee..',
+  '888bbbbwbwwbb8eeee8bbbbwbwwbbbb888',
+  '888eeebbbbbbe8eeee8eeebbbbbbeee888',
+  '..eeeecccccce8eeee8eeecccccceeee..',
+  '888bbbbbbbbbb8eeee8bbbbbbbbbbbb888',
+  '888eeeeeeeeee8eeee8eeeeeeeeeeee888',
+  '..eeeeeeeeeee8eeee8eeeeeeeeeeeee..',
+  '888bbbbbbbbbb8eeee8bbbbbbbbbbbb888',
+];
+const R_HOSTINEC = [
+  '......eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee......',
+  '.....ccccccccccccccccccccccccccccccccc......',
+  '....eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.....',
+  '...ccccccccccccccccccccccccccccccccccccc....',
+  '..eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee...',
+  '..cccccccccccccccccccccccccccccccccccccccc..',
+  '.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee..',
+  'ccccccccccccccccccccccccccccccccccccccccccc.',
+  '.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.',
+  '.WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW.',
+  '.WWWbbbbbbWWWbbbbbbWWWbbbbbbWWWbbbbbbWWWWWW.',
+  '.WWWbwbwwbWWWbwbwwbWWWbwbwwbWWWbwbwwbWWWWWW.',
+  '.WWWbbbbbbWWWbbbbbbWWWbbbbbbWWWbbbbbbWWWWWW.',
+  '.WWWbwbwwbWWWbwbwwbWWWbwbwwbWWWbwbwwbWWWWWW.',
+  '.WWWbbbbbbWWWbbbbbbWWWbbbbbbWWWbbbbbbWWWWWW.',
+  '.WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW.',
+  '.WWeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeWWWWWWWW.',
+  '.WWeWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWeWeeeeeeW.',
+  '.WWeWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWeWe3333eW.',
+  '.WWeWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWeWe3333eW.',
+  '.WWeWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWeWe3333eW.',
+  '.WWeWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWeWeeeeeeW.',
+  '.WWeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeWeeeeeeW.',
+  '.WWWbbbbbbWWWbbbbbbWWWbbbbbbWWWWWWWWeeeeeeW.',
+  '.WWWbwwwwbWWWbwwwwbWWWbwwwwbWWWWWWWWeeeeeeW.',
+  '.WWWbwwwwbWWWbwwwwbWWWbwwwwbWWWWWWWWeeeeeeW.',
+  '.WWWbbbbbbWWWbbbbbbWWWbbbbbbWWWWWWWWeeeeeeW.',
+  '.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.',
+];
+const R_POTRAVINY = [
+  '9999999999999999999999999999999999999999999999',
+  '9999999999999999999999999999999999999999999999',
+  '.cccccccccccccccccccccccccccccccccccccccccccc.',
+  '.cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc.',
+  '.cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc.',
+  '.cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc.',
+  '.cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc.',
+  '.cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc.',
+  '.cccccccccccccccccccccccccccccccccccccccccccc.',
+  '.aa49aaa4a4aaaa9444aaaa4444aa4aaaaaaa94a4aaaa.',
+  '.aaaaaaaaaaaaaaaaaaaaaaaaaaaa44aaaaaaaa4a49aa.',
+  '.aa33333333333aaa33333333333aaaa33aa33a4a9aaa.',
+  '.aa33333333333aaa33333333333aaaa33aa33aadddd9.',
+  '.aa33333333333aaa33333333333aaaa33aa33aadccda.',
+  '.aa33333333333aaa33333333333aaaa33aa33a4dccda.',
+  '.aa3dd3cc3dd33aaa3ff3bb3bb33aaaa33aa33aadccd4.',
+  '.aa3dd3cc3dd33aaa3ff3bb3bb33aaaa33aa33aadddda.',
+  '.aa3dd3cc3dd33aaa3ff3bb3bb33a9aa33aa33aaaa4aa.',
+  '.aa33333333333a4a33333333333aaaa33aa33aaaaaaa.',
+  '.a9aaaaaa49a4aaa9aaa9aaaaa4aaaaa33aa33a4a4a49.',
+];
+const R_BUDKA = [
+  '88888888',
+  '88888888',
+  'ffffffff',
+  'fbbbbbbf',
+  'fbbbbbbf',
+  'ffffffff',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'f333333f',
+  'feeeeeef',
+  'feeeeeef',
+];
+const R_ZASTAVKA2 = [
+  'aaaaaaaaaaaaaaaaaaaaaa',
+  'aaaaaaaaaaaaaaaaaaaaaa',
+  'aad88c88c88d88d88288aa',
+  'aad88c88c88d88d88288aa',
+  'aad88c88c88d88d88288aa',
+  'aad88c88c88d88d88288aa',
+  'aad88c88c88d88d88288aa',
+  'aa888888888888888888aa',
+  'aa888888888888888888aa',
+  'aa888888888888888888aa',
+  'aa8eeeeeeeeeeeeeeee8aa',
+  'aa88e888888888888e88aa',
+  'aa88e888888888888e88aa',
+  'aa88e888888888888e88aa',
+];
+const R_KRAVIN = [
+  '.....eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.....',
+  '....cccccccccccccccccccccccccccccccccccccccccccccccccccccccc....',
+  '...eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee...',
+  '..cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..',
+  '.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.',
+  'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+  'WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW',
+  'WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW',
+  'WWWWWWWWWWWWWWWWWWWWWWWWWWWWeeeeeeeWWWWWWWWWWWWWWWWWWWWWWWWWWWWW',
+  'WWWwwwWWWwwwWWWwwwWWWwwwWWWweeeeeeewWWWwwwWWWwwwWWWwwwWWWwwwWWWW',
+  'WWWwwwWWWwwwWWWwwwWWWwwwWWWweeeeeeewWWWwwwWWWwwwWWWwwwWWWwwwWWWW',
+  'WWWwwwWWWwwwWWWwwwWWWwwwWWWweeeeeeewWWWwwwWWWwwwWWWwwwWWWwwwWWWW',
+  'WWWWWWWWWWWWWWWWWWWWWWWWWWWWeeeeeeeWWWWWWWWWWWWWWWWWWWWWWWWWWWWW',
+  'WWWWWWWWWWWWWWWWWWWWWWWWWWWWeeeeeeeWWWWWWWWWWWWWWWWWWWWWWWWWWWWW',
+  'WWWWWWWWWWWWWWWWWWWWWWWWWWWWeeeeeeeWWWWWWWWWWWWWWWWWWWWWWWWWWWWW',
+  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+];
+const R_SILO = [
+  '...999999...',
+  '...aaaaaa...',
+  '..aaaaaaaa..',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+  '.aaaaaaa999.',
+  '.9999999999.',
+  '.aaaaaaa999.',
+];
+const R_SMRK = [
+  '.....55.....',
+  '.....55.....',
+  '.....55.....',
+  '....5555....',
+  '....5665....',
+  '....5555....',
+  '....5555....',
+  '....5555....',
+  '...555555...',
+  '...566555...',
+  '...555555...',
+  '...555555...',
+  '...555555...',
+  '..55555555..',
+  '..56655555..',
+  '...555555...',
+  '..55555555..',
+  '..55555555..',
+  '..55555555..',
+  '.5665555555.',
+  '..55555555..',
+  '.5555555555.',
+  '.5555555555.',
+  '.5555555555.',
+  '566555555555',
+  '.5555555555.',
+  '.....ee.....',
+  '.....ee.....',
+  '.....ee.....',
+  '.....ee.....',
+];
+const R_BRIZA = [
+  '.........7777.',
+  '......7777777.',
+  '.....77777777.',
+  '......777777..',
+  '......777767..',
+  '..666.6676666.',
+  '..7776.776666.',
+  '..7777.776666.',
+  '..7777bb776...',
+  '..6777b0......',
+  '..6677bb7777..',
+  '...777bb77777.',
+  '..777.0b77777.',
+  '..7666bb7777..',
+  '.76666bb77777.',
+  '..7666b077777.',
+  '....66bb..77..',
+  '......bb......',
+  '......0b......',
+  '......bb......',
+  '......bb......',
+  '......b0......',
+  '......bb......',
+  '......bb......',
+  '......0b......',
+  '......bb......',
+  '.....9999.....',
+  '.....9999.....',
+];
+const R_VRBA = [
+  '..................',
+  '......666666......',
+  '....6666666666....',
+  '...666666666666...',
+  '..66666666666666..',
+  '..66666666666666..',
+  '..66666666666666..',
+  '.6766776767766766.',
+  '..76677676776676..',
+  '..76677676776676..',
+  '..76677676776676..',
+  '..7667767677667...',
+  '..766776ee77667...',
+  '..76.776ee77667...',
+  '.....766ee.7......',
+  '.....766ee........',
+  '........ee........',
+  '........ee........',
+];
+const R_JABLON = [
+  '................',
+  '.......66.......',
+  '....66666666....',
+  '...7777776666c..',
+  '..677c77766666..',
+  '..77777777c666..',
+  '..677c7776c666..',
+  '..6777777c6666..',
+  '..6666666666c6..',
+  '..6666666c66c6..',
+  '...6666666666...',
+  '....666ee666....',
+  '.......ee.......',
+  '.......ee.......',
+  '.......ee.......',
+  '.......ee.......',
+  '.......ee.......',
+  '.......ee.......',
+];
+const R_VYSTRAZNIK = [
+  'cc.........cc',
+  '.bb.......bb.',
+  '..bbb...bbb..',
+  '....bb.bb....',
+  '.....bab.....',
+  '....bbabb....',
+  '...bb.a.bb...',
+  '..bb..a..bb..',
+  'ccb...a...bcc',
+  '......a......',
+  '......c......',
+  '...0000000...',
+  '...0c000c0...',
+  '...0000000...',
+  '......c......',
+  '......c......',
+  '......a......',
+  '......a......',
+  '......c......',
+  '......c......',
+  '......a......',
+  '......a......',
+  '......c......',
+  '......c......',
+  '......a......',
+  '......a......',
+];
+const R_PLOT = [
+  'a.....a.....a.....a.....a.....',
+  'a9.9.9a9.9.9a9.9.9a9.9.9a9.9.9',
+  'a.9.9.a.9.9.a.9.9.a.9.9.a.9.9.',
+  'a9.9.9a9.9.9a9.9.9a9.9.9a9.9.9',
+  'a.9.9.a.9.9.a.9.9.a.9.9.a.9.9.',
+  'a9.9.9a9.9.9a9.9.9a9.9.9a9.9.9',
+  'a.9.9.a.9.9.a.9.9.a.9.9.a.9.9.',
+  '999999999999999999999999999999',
+];
+
+// nápis do spritu (písmo 3×5, index barvy)
+function stampText(spr, t, x, y, col) {
+  for (const ch of t) {
+    const g = FONT[ch];
+    if (g) for (let r = 0; r < 5; r++) for (let q = 0; q < 3; q++)
+      if (g[r * 3 + q] === '1' && x + q < spr.w && y + r < spr.h) spr.d[(y + r) * spr.w + x + q] = col;
+    x += 4;
+  }
+  return spr;
+}
+const SPR_STATEK = sprite(village(R_STATEK), 0.3);
+const SPR_VRATA = sprite(village(R_VRATA), 0.27);
+const SPR_SUMPERAK = sprite(village(R_SUMPERAK), 0.3);
+const SPR_KOSTKA = sprite(village(R_KOSTKA), 0.28);
+const SPR_ROUBENKA = sprite(village(R_ROUBENKA), 0.27);
+const SPR_HOSTINEC = stampText(sprite(village(R_HOSTINEC), 0.32), 'HOSTINEC', 4, 17, 0);
+const SPR_POTRAVINY = stampText(sprite(village(R_POTRAVINY), 0.33), 'POTRAVINY', 5, 3, 12);
+const SPR_BUDKA = sprite(R_BUDKA, 0.15);
+const SPR_ZASTAVKA2 = sprite(R_ZASTAVKA2, 0.17);
+const SPR_KRAVIN = sprite(village(R_KRAVIN), 0.7);
+const SPR_SILO = sprite(R_SILO, 0.42);
+const SPR_SMRK = sprite(R_SMRK, 0.38), SPR_SMRK2 = { ...SPR_SMRK, wpp: 0.5 }, SPR_SMRK3 = { ...SPR_SMRK, wpp: 0.3 };
+const SPR_BRIZA = sprite(R_BRIZA, 0.4);
+const SPR_VRBA = sprite(R_VRBA, 0.45);
+const SPR_JABLON = sprite(R_JABLON, 0.33);
+const SPR_VYSTRAZNIK = sprite(R_VYSTRAZNIK, 0.13);
+const SPR_PLOT = sprite(R_PLOT, 0.3);
+const SPR_LIPA = sprite([
+  '.....6676.....',
+  '...66677766...',
+  '..6667777666..',
+  '.666677766665.',
+  '.666666666655.',
+  '66676666665555',
+  '66777666655555',
+  '.6666666555555',
+  '.566666555555.',
+  '..5566555555..',
+  '...55555555...',
+  '.....5ee5.....',
+  '......ee......',
+  '......ee......',
+  '......ee......',
+  '.....eeee.....',
+], 0.6);
+const SPR_TRESEN = { ...SPR_LIPA, wpp: 0.42 };
+const HOUSE = [
+  '........cc........',
+  '.......cccc.......',
+  '......ccWWcc......',
+  '.....ccWWWWcc.....',
+  '....ccWWwwWWcc....',
+  '...ccWWWwwWWWcc...',
+  '..ccWWWWWWWWWWcc..',
+  '.ccWWWWWWWWWWWWcc.',
+  'ccWWWWWWWWWWWWWWcc',
+  '..WWWWWWWWWWWWWW..',
+  '..WwwWWwwWWwwWWW..',
+  '..WwwWWwwWWwwWWW..',
+  '..WWWWWWWWWWWeeW..',
+  '..WWWWWWWWWWWeeW..',
+  '..aaaaaaaaaaaeea..',
+];
+const SPR_HOUSE_A = sprite(village(HOUSE), 0.55);
+const SPR_HOUSE_B = sprite(village(HOUSE.map(r => r.replace(/c/g, 'f'))), 0.5);
+const SPR_HOUSE_C = sprite(village(HOUSE.map(r => (ENV.night ? r : r.replace(/W/g, 'd')).replace(/c/g, 'e'))), 0.52);
+const SPR_CHURCH = sprite(village([
+  '..........0..........',
+  '.........000.........',
+  '..........0..........',
+  '.........888.........',
+  '........88888........',
+  '.......8888888.......',
+  '........88888........',
+  '.........888.........',
+  '........WWWWW........',
+  '........WwWwW........',
+  '........WwWwW........',
+  '........WWWWW........',
+  '........WWWWW........',
+  '..cccccWWWWWWWccccc..',
+  '.ccccccWWWWWWWcccccc.',
+  'cccccccWWWWWWWccccccc',
+  '..WWWWWWWWWWWWWWWWW..',
+  '..WwwWWWWWWWWWWWwwW..',
+  '..WwwWWWWWWWWWWWwwW..',
+  '..WwwWWWWWeeWWWWwwW..',
+  '..WWWWWWWWeeWWWWWWW..',
+  '..aaaaaaaaeeaaaaaaa..',
+]), 0.6);
+const SPR_KAPLE = sprite(village([
+  '..cc..',
+  '.cccc.',
+  'cccccc',
+  '.WWWW.',
+  '.W00W.',
+  '.W00W.',
+  '.WWWW.',
+  '.WWWW.',
+  '.WWWW.',
+  'aaaaaa',
+]), 0.35);
+const SPR_KRIZ = sprite(['..0..', '00000', '..0..', '..0..', '..0..', '..0..', '..0..', '.aaa.'], 0.3);
+const SPR_PATNIK = sprite(['000', '0f0', '000', 'bbb', 'bbb', 'bbb', 'bbb', 'bbb', 'bbb'], 0.12);
+const SPR_SLOUP = sprite(['.b.....b.', 'eeeeeeeee', ...Array(22).fill('....e....')], 0.4);
+const SPR_BALIK = sprite(['.dddd.', 'dd77dd', 'd7dd7d', 'dd77dd', '.dddd.'], 0.3);
+const SPR_ZASTAVKA = sprite(['.dddd.', 'd0dd0d', 'dd00dd', 'd0dd0d', '.dddd.', '..a...', '..a...', '..a...', '..a...', '..a...', '..a...'], 0.16);
+const RW_CHEVRON = CHEVRON.map(r => r.replace(/d/g, 'X').replace(/0/g, 'c').replace(/X/g, 'b'));
+const SPR_RCHEV_L = sprite(RW_CHEVRON, 0.25), SPR_RCHEV_R = sprite(mirrorRows(RW_CHEVRON), 0.25);
+// cedule obce (bílá, černý rámeček); konec obce = červené přeškrtnutí
+function makeSign(name, exit) {
+  const w = name.length * 4 + 3, rows = [];
+  for (let y = 0; y < 9; y++) {
+    let r = '';
+    for (let x = 0; x < w; x++) {
+      let c = (y === 0 || y === 8 || x === 0 || x === w - 1) ? '0' : 'b';
+      const gx = x - 2, gy = y - 2, ch = FONT[name[Math.floor(gx / 4)]];
+      if (gy >= 0 && gy < 5 && gx >= 0 && gx % 4 < 3 && ch && ch[gy * 3 + gx % 4] === '1') c = '0';
+      if (exit && Math.abs((y - 1) / 7 * (w - 3) - (w - 2 - x)) < 1.2 && y > 0 && y < 8) c = 'c';
+      r += c;
+    }
+    rows.push(r);
+  }
+  const post = '.'.repeat(Math.floor(w / 2)) + 'a';
+  for (let k = 0; k < 7; k++) rows.push(post);
+  return sprite(rows, 0.13);
+}
+
+// --- benzinka (stříška, stojany, kiosek, cedule) ---
+function makeLabel(textStr, fg, bg, wpp, post = 6) {
+  const w = textStr.length * 4 + 3, rows = [];
+  for (let y = 0; y < 9; y++) {
+    let r = '';
+    for (let x = 0; x < w; x++) {
+      let c = (y === 0 || y === 8 || x === 0 || x === w - 1) ? fg : bg;
+      const gx = x - 2, gy = y - 2, ch = FONT[textStr[Math.floor(gx / 4)]];
+      if (gy >= 0 && gy < 5 && gx >= 0 && gx % 4 < 3 && ch && ch[gy * 3 + gx % 4] === '1') c = fg;
+      r += c;
+    }
+    rows.push(r);
+  }
+  const pr = '.'.repeat(Math.floor(w / 2)) + 'a';
+  for (let k = 0; k < post; k++) rows.push(pr);
+  return sprite(rows, wpp);
+}
+const SPR_STRISKA = sprite([
+  'c'.repeat(30), 'c'.repeat(30), 'a9'.repeat(15), '9a'.repeat(15),
+  ...Array(13).fill('...b' + '.'.repeat(22) + 'b...'),
+], 0.5);
+const SPR_STOJAN = sprite([
+  '.aaaaa.', 'bbbbbbb', 'b00000b', 'b0b0b0b', 'b00000b', 'ccccccc', 'cbcbcbc', 'ccccccc',
+  'bbbbbbb', 'bbbbbbb', 'bbbbbbb', 'aaaaaaa',
+], 0.17);
+const SPR_KIOSEK = sprite([
+  'c'.repeat(24),
+  'cbbbbbbbbbbbbbbbbbbbbbbc',
+  'c'.repeat(24),
+  'c3333c3333c3333c3333c00c', 'c3333c3333c3333c3333c00c', 'c3333c3333c3333c3333c00c',
+  'c3333c3333c3333c3333c00c', 'c'.repeat(24),
+  'eaeaeaeaeaeaeaeaeaeaeaea', 'aeaeaeaeaeaeaeaeaeaeaeae',
+], 0.4);
+const SPR_PHM = makeLabel('PHM', '0', 'b', 0.16);
+const SPR_PHM_300 = makeLabel('PHM 300 M', 'b', '2', 0.12);
+
+function mulberry(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Trať: půdorys z kontrolních bodů (Catmull-Rom) + výška (kopce a hupy)
+// ---------------------------------------------------------------------------
+const ROAD_W = RURAL ? 7.5 : 12, GRASS_W = RURAL ? 45 : 30, CURB_W = 1.2;
+const CTRL = [[0, 0], [0, 520], [90, 760], [330, 860], [560, 780], [640, 560], [520, 380],
+              [560, 170], [760, 40], [780, -260], [560, -430], [260, -420], [90, -250]];
+
+let N, L, DS;
+let TX, TZ, TY, TH, TK, RX, RZ;
+const DECO = []; // dekorace na vzorek: [{spr, off}]
+let FIELD_L, FIELD_R; // typ pole vlevo/vpravo na vzorek (venkov)
+let PUMP_I = 0, PUMP_S = 0; // benzinka
+let VILLAGE_AT = null;       // index obce na vzorku (-1 = mimo obec)
+// úseky trati: 0 pole, 1 alej, 2 les, 3 údolí s potokem, 4 obec
+const SECTIONS = [[0, 1], [0.06, 1], [0.16, 0], [0.36, 2], [0.48, 3], [0.6, 2], [0.72, 1], [0.8, 0], [0.9, 1]];
+let SECTION = null, RAIL_I = -1;
+const VB_VILLAGE = 0.45;     // VB číhá v obci Borek
+
+(function buildTrack() {
+  const dense = [];
+  const n = CTRL.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = CTRL[(i - 1 + n) % n], p1 = CTRL[i], p2 = CTRL[(i + 1) % n], p3 = CTRL[(i + 2) % n];
+    for (let k = 0; k < 200; k++) {
+      const t = k / 200, t2 = t * t, t3 = t2 * t;
+      const f = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      dense.push([f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])]);
+    }
+  }
+  const cum = [0];
+  for (let i = 1; i <= dense.length; i++) {
+    const a = dense[i - 1], b = dense[i % dense.length];
+    cum.push(cum[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1]));
+  }
+  L = cum[dense.length];
+  N = Math.round(L / 3);
+  DS = L / N;
+  TX = new Float32Array(N); TZ = new Float32Array(N); TY = new Float32Array(N);
+  TH = new Float32Array(N); TK = new Float32Array(N); RX = new Float32Array(N); RZ = new Float32Array(N);
+  let k = 0;
+  for (let i = 0; i < N; i++) {
+    const s = i * DS;
+    while (cum[k + 1] < s) k++;
+    const t = (s - cum[k]) / (cum[k + 1] - cum[k]);
+    const a = dense[k], b = dense[(k + 1) % dense.length];
+    TX[i] = a[0] + (b[0] - a[0]) * t;
+    TZ[i] = a[1] + (b[1] - a[1]) * t;
+  }
+  // výška: velké kopce + oblasti s krátkými hupy (vše periodické přes délku okruhu)
+  const nb = Math.round(L / 26);
+  for (let i = 0; i < N; i++) {
+    const u = i / N * Math.PI * 2;
+    let y = 20 * Math.sin(u * 3 + 0.5) + 9 * Math.sin(u * 7 + 2.1) + 2.5 * Math.sin(u * 13);
+    const zone = Math.max(0, Math.sin(u * 4 + 1));
+    y += 0.45 * zone * zone * zone * Math.sin(u * nb);
+    TY[i] = y;
+  }
+  for (let i = 0; i < N; i++) {
+    const a = (i - 1 + N) % N, b = (i + 1) % N;
+    const h = Math.atan2(TX[b] - TX[a], TZ[b] - TZ[a]);
+    TH[i] = h;
+    RX[i] = Math.cos(h);
+    RZ[i] = -Math.sin(h);
+  }
+  const raw = new Float32Array(N);
+  for (let i = 0; i < N; i++) raw[i] = wrapAng(TH[(i + 1) % N] - TH[i]) / DS;
+  for (let i = 0; i < N; i++) {
+    let sum = 0;
+    for (let j = -6; j <= 6; j++) sum += raw[(i + j + N) % N];
+    TK[i] = sum / 13;
+  }
+  // dekorace
+  const rnd = mulberry(1988);
+  for (let i = 0; i < N; i++) {
+    const d = [];
+    if (RURAL) { DECO.push(d); continue; }
+    if (ENV.deco === 'lamp') {
+      if (i % 8 === 0) d.push({ spr: SPR_LAMP_L, off: -(ROAD_W / 2 + 3) });
+      if (i % 8 === 4) d.push({ spr: SPR_LAMP_R, off: ROAD_W / 2 + 3 });
+    } else {
+      const T = ENV.deco === 'cactus' ? SPR_CACTUS : SPR_TREE, pr = ENV.deco === 'cactus' ? 0.2 : 0.45;
+      if (i % 3 === 0 && rnd() < pr) d.push({ spr: T, off: -(ROAD_W / 2 + 7 + rnd() * 28) });
+      if (i % 3 === 1 && rnd() < pr) d.push({ spr: T, off: (ROAD_W / 2 + 7 + rnd() * 28) });
+      if (i % 2 === 0 && rnd() < 0.25) d.push({ spr: SPR_BUSH, off: (rnd() < 0.5 ? -1 : 1) * (ROAD_W / 2 + 3 + rnd() * 6) });
+    }
+    const kk = TK[i];
+    if (Math.abs(kk) > 0.006 && i % 5 === 0) {
+      const side = kk > 0 ? -1 : 1; // na vnější straně zatáčky
+      d.push({ spr: kk > 0 ? SPR_CHEV_R : SPR_CHEV_L, off: side * (ROAD_W / 2 + 2.5) });
+    }
+    if (i % 140 === 70) d.push({ spr: SPR_BOARD, off: -(ROAD_W / 2 + 5) });
+    if (i > N - 40 && i % 9 === 0) d.length = 0, d.push({ spr: SPR_STAND, off: -(ROAD_W / 2 + 14) });
+    DECO.push(d);
+  }
+  if (RURAL) buildRural(rnd);
+  // benzinka vpravo u silnice
+  PUMP_I = Math.round(0.3 * N); PUMP_S = PUMP_I * DS;
+  const hw = ROAD_W / 2;
+  for (let k = PUMP_I - 12; k <= PUMP_I + 12; k++) DECO[mod(k, N)] = DECO[mod(k, N)].filter(o => o.spr !== SPR_LIPA && o.spr !== SPR_SLOUP);
+  DECO[mod(PUMP_I - 100, N)].push({ spr: SPR_PHM_300, off: hw + 2 });
+  DECO[mod(PUMP_I - 4, N)].push({ spr: SPR_PHM, off: hw + 2 });
+  DECO[mod(PUMP_I + 5, N)].push({ spr: SPR_KIOSEK, off: hw + 15 });
+  DECO[mod(PUMP_I + 1, N)].push({ spr: SPR_STRISKA, off: hw + 8 });
+  DECO[mod(PUMP_I - 1, N)].push({ spr: SPR_STOJAN, off: hw + 6 });
+  DECO[mod(PUMP_I + 1, N)].push({ spr: SPR_STOJAN, off: hw + 6 });
+})();
+
+function buildRural(rnd) {
+  const hw = ROAD_W / 2;
+  SECTION = new Uint8Array(N);
+  for (let i = 0; i < N; i++) { const f = i / N; let t = 0; for (const [f0, ty] of SECTIONS) if (f >= f0) t = ty; SECTION[i] = t; }
+  FIELD_L = new Uint8Array(N); FIELD_R = new Uint8Array(N);
+  for (let b = 0; b < N; b += 40) {
+    const fl = Math.floor(rnd() * 4), fr = Math.floor(rnd() * 4);
+    for (let i = b; i < Math.min(N, b + 40); i++) { FIELD_L[i] = fl; FIELD_R[i] = fr; }
+  }
+  const VILLAGES = [[0.12, 'LHOTA'], [0.45, 'BOREK'], [0.78, 'OSEK']];
+  const inVillage = VILLAGE_AT = new Int8Array(N).fill(-1);
+  const put = (i, spr, off, extra) => DECO[mod(i, N)].push({ spr, off, ...extra });
+  VILLAGES.forEach(([f, name], vi) => {
+    const c = Math.round(f * N), half = 45;
+    for (let i = c - half; i <= c + half; i++) { inVillage[mod(i, N)] = vi; SECTION[mod(i, N)] = 4; }
+    put(c - half, makeSign(name, false), hw + 2); put(c - half - 2, makeSign(name, false), -(hw + 2));
+    put(c + half, makeSign(name, true), hw + 2); put(c + half + 2, makeSign(name, true), -(hw + 2));
+    // náves: kostel, hostinec, potraviny s budkou, zastávka, kaplička
+    put(c, SPR_CHURCH, -(hw + 20));
+    put(c - 4, SPR_HOSTINEC, hw + 10);
+    put(c + 5, SPR_POTRAVINY, -(hw + 10)); put(c + 8, SPR_BUDKA, -(hw + 3.5));
+    put(c + 12, SPR_ZASTAVKA2, hw + 3); put(c + 13, SPR_ZASTAVKA, hw + 1.5);
+    put(c - half + 6, SPR_KAPLE, -(hw + 5));
+    // domy po obou stranách: statky s vraty, kostky s plotem, šumperáky, roubenky
+    for (const side of [-1, 1]) {
+      let i = c - half + 3 + (side > 0 ? 0 : 2);
+      while (i < c + half - 3) {
+        if (Math.abs(i - c) < 9) { i += 3; continue; }
+        const r = rnd(), o = side * (hw + 9 + rnd() * 2);
+        if (r < 0.3) { put(i, SPR_STATEK, o); put(i + 4, SPR_VRATA, side * (hw + 7)); i += 8; }
+        else if (r < 0.58) { put(i, SPR_KOSTKA, o); put(i + 1, SPR_PLOT, side * (hw + 3)); put(i - 1, SPR_PLOT, side * (hw + 3)); i += 5; }
+        else if (r < 0.78) { put(i, SPR_SUMPERAK, o); i += 6; }
+        else { put(i, SPR_ROUBENKA, o); i += 5; }
+        if (rnd() < 0.5) put(i - 1, rnd() < 0.5 ? SPR_JABLON : SPR_TRESEN, side * (hw + 18 + rnd() * 6));
+        if (ENV.night && rnd() < 0.5) put(i, side > 0 ? SPR_LAMP_R : SPR_LAMP_L, side * (hw + 1.5));
+      }
+    }
+  });
+  // železniční přejezd v údolí
+  RAIL_I = Math.round(0.55 * N);
+  put(RAIL_I - 3, SPR_VYSTRAZNIK, hw + 1.5); put(RAIL_I + 3, SPR_VYSTRAZNIK, -(hw + 1.5));
+  // JZD na kraji pole
+  put(Math.round(0.2 * N), SPR_KRAVIN, -(hw + 70)); put(Math.round(0.2 * N) + 6, SPR_SILO, -(hw + 50));
+  put(Math.round(0.85 * N), SPR_KRAVIN, hw + 80);
+
+  for (let i = 0; i < N; i++) {
+    if (inVillage[i] >= 0) continue;
+    const d = DECO[i], sec = SECTION[i];
+    if (sec === 2) {                                         // les: hustý smrkový, sem tam bříza
+      FIELD_L[i] = FIELD_R[i] = 4;
+      for (const side of [-1, 1]) {
+        if (rnd() < 0.85) d.push({ spr: [SPR_SMRK, SPR_SMRK2, SPR_SMRK3][Math.floor(rnd() * 3)], off: side * (hw + 3 + rnd() * 3) });
+        if (rnd() < 0.7) d.push({ spr: rnd() < 0.15 ? SPR_BRIZA : SPR_SMRK2, off: side * (hw + 8 + rnd() * 25) });
+      }
+    } else if (sec === 1) {                                  // alej: lípy a jabloně
+      if (i % 4 === 0) {
+        const T = Math.floor(i / 120) % 2 ? SPR_JABLON : SPR_LIPA;
+        d.push({ spr: T, off: -(hw + 3.5) }); d.push({ spr: T, off: hw + 3.5 });
+      }
+    } else if (sec === 3) {                                  // údolí: potok vlevo s vrbami, louka
+      FIELD_L[i] = 3;
+      if (i % 3 === 0 && rnd() < 0.7) d.push({ spr: SPR_VRBA, off: -(hw + 13 + rnd() * 4) });
+      if (i % 7 === 0 && rnd() < 0.5) d.push({ spr: SPR_BRIZA, off: hw + 6 + rnd() * 20 });
+    } else {                                                 // pole: osamělé stromy, balíky
+      if (i % 3 === 0 && rnd() < 0.08) d.push({ spr: [SPR_LIPA, SPR_JABLON, SPR_BRIZA][Math.floor(rnd() * 3)], off: (rnd() < 0.5 ? -1 : 1) * (hw + 10 + rnd() * 30) });
+      if (i % 5 === 0 && rnd() < 0.18) {
+        const side = rnd() < 0.5 ? -1 : 1, fld = side < 0 ? FIELD_L[i] : FIELD_R[i];
+        if (fld === 0 || fld === 3) d.push({ spr: SPR_BALIK, off: side * (hw + 12 + rnd() * 28) });
+      }
+    }
+    if (sec !== 2 && i % 8 === 2) { d.push({ spr: SPR_PATNIK, off: -(hw + 0.8) }); d.push({ spr: SPR_PATNIK, off: hw + 0.8 }); }
+    if ((sec === 0 || sec === 1) && i % 14 === 7) d.push({ spr: SPR_SLOUP, off: -(hw + 9), pole: true });
+    if (i % 230 === 115) d.push({ spr: rnd() < 0.5 ? SPR_KRIZ : SPR_KAPLE, off: hw + 4 });
+    const kk = TK[i];
+    if (Math.abs(kk) > 0.006 && i % 5 === 0) d.push({ spr: kk > 0 ? SPR_RCHEV_R : SPR_RCHEV_L, off: (kk > 0 ? -1 : 1) * (hw + 2) });
+  }
+}
+
+function wrapAng(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function mod(a, n) { return ((a % n) + n) % n; }
+
+function trackAt(s) {
+  s = mod(s, L);
+  const f = s / DS, i = Math.floor(f) % N, k = (i + 1) % N, t = f - Math.floor(f);
+  return {
+    x: TX[i] + (TX[k] - TX[i]) * t,
+    z: TZ[i] + (TZ[k] - TZ[i]) * t,
+    y: TY[i] + (TY[k] - TY[i]) * t,
+    h: TH[i] + wrapAng(TH[k] - TH[i]) * t,
+    k: TK[i] + (TK[k] - TK[i]) * t,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Paralaxní vrstvy pozadí (periodické, šířka LW)
+// ---------------------------------------------------------------------------
+const LW = 1024;
+const MT_FAR = new Float32Array(LW), MT_MID = new Float32Array(LW), MT_NEAR = new Float32Array(LW);
+const CLOUDS = new Uint8Array(LW * 26);
+const CONES = new Float32Array(LW), NEAR_H = 32, NEAR_IMG = new Uint8Array(LW * NEAR_H).fill(255);
+(function buildRuralLayers() {
+  const T = Math.PI * 2 / LW;
+  const cones = [[120, 30, 24], [165, 22, 16], [420, 36, 28], [470, 24, 18], [760, 30, 22], [905, 18, 30]];
+  for (let u = 0; u < LW; u++) {
+    let h = 5 + 2 * Math.sin(u * T * 4);
+    for (const [c, a, w] of cones) {
+      const dd = mod(u - c + LW / 2, LW) - LW / 2;
+      h = Math.max(h, 4 + a * Math.exp(-(dd / w) * (dd / w)));
+    }
+    CONES[u] = h;
+  }
+  const rnd = mulberry(77), img = NEAR_IMG;
+  const put = (x, y, c) => { if (y >= 0 && y < NEAR_H) img[y * LW + mod(x, LW)] = c; };
+  for (let k = 0; k < 70; k++) {          // shluky stromů na obzoru
+    const cx = rnd() * LW, r = 2 + rnd() * 4.5, cy = NEAR_H - 1 - r * 0.3;
+    for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++)
+      if (x * x + y * y <= r * r) put(Math.round(cx + x), Math.round(cy + y), (x + y < -r * 0.6) ? GREEN : DGREEN);
+  }
+  for (const vc of [200, 560, 880]) {     // vesnice na obzoru
+    for (let k = 0; k < 12; k++) {
+      const x0 = Math.round(vc + (rnd() - 0.5) * 110), w = 5 + Math.floor(rnd() * 4), wh = 3 + Math.floor(rnd() * 2);
+      const roof = rnd() < 0.7 ? RED : ORANGE, wall = ENV.night ? GREY : WHITE;
+      for (let y = 0; y < wh; y++) for (let x = 0; x < w; x++) put(x0 + x, NEAR_H - 1 - y, wall);
+      put(x0 + 1 + Math.floor(rnd() * (w - 2)), NEAR_H - 2, ENV.night ? YELLOW : BLACK);
+      const rh = Math.ceil(w / 2);
+      for (let y = 0; y < rh; y++) for (let x = y; x < w - y; x++) put(x0 + x, NEAR_H - 1 - wh - y, roof);
+    }
+    const tx = vc + 8;                    // kostelní věž s bání
+    for (let y = 0; y < 11; y++) for (let x = 0; x < 3; x++) put(tx + x, NEAR_H - 1 - y, ENV.night ? GREY : WHITE);
+    for (const [dy, w] of [[11, 3], [12, 5], [13, 3], [14, 1], [15, 1]]) for (let x = 0; x < w; x++) put(tx + 1 - (w >> 1) + x, NEAR_H - 1 - dy, ASPH_D);
+    for (let y = 0; y < 5; y++) for (let x = 0; x < 9; x++) put(tx + 3 + x, NEAR_H - 1 - y, ENV.night ? GREY : WHITE);
+    for (let y = 0; y < 3; y++) for (let x = y; x < 9 - y; x++) put(tx + 3 + x, NEAR_H - 6 - y, RED);
+  }
+})();
+(function buildLayers() {
+  const rnd = mulberry(42);
+  const T = Math.PI * 2 / LW;
+  for (let u = 0; u < LW; u++) {
+    MT_FAR[u] = 26 + 12 * Math.sin(u * T * 3 + 1) + 8 * Math.abs(Math.sin(u * T * 7 + 2)) + 3 * Math.sin(u * T * 19);
+    MT_MID[u] = 11 + 5 * Math.sin(u * T * 5 + 0.3) + 3 * Math.sin(u * T * 11 + 1) + 1.5 * Math.sin(u * T * 29);
+  }
+  for (let u = 0; u < LW; u++) {
+    MT_NEAR[u] = 3 + 1.5 * Math.sin(u * T * 13) + (rnd() < 0.5 ? rnd() * 3 : 0);
+  }
+  for (let c = 0; c < 9; c++) {
+    const cx = rnd() * LW, cy = 6 + rnd() * 14, rx = 18 + rnd() * 30, ry = 3 + rnd() * 3;
+    for (let b = 0; b < 4; b++) {
+      const bx = cx + (rnd() - 0.5) * rx, by = cy - rnd() * ry, brx = rx * (0.4 + rnd() * 0.4), bry = ry * (0.8 + rnd() * 0.6);
+      for (let y = 0; y < 26; y++) for (let x = Math.floor(bx - brx); x <= bx + brx; x++) {
+        const d = ((x - bx) / brx) ** 2 + ((y - by) / bry) ** 2;
+        if (y > cy + 1) continue; // plochý spodek mraku
+        const i = y * LW + mod(x, LW);
+        if (d < 0.6) CLOUDS[i] = 2; else if (d < 1 && CLOUDS[i] < 1) CLOUDS[i] = 1;
+      }
+    }
+  }
+})();
+
+// ---------------------------------------------------------------------------
+// Kamera a projekce
+// ---------------------------------------------------------------------------
+const FX = 150, FY = 125, NEAR = 0.4, HOR0 = 74, DRAW = 175;
+const cam = { x: 0, y: 0, z: 0, h: 0, cos: 1, sin: 0, unwrapped: 0 };
+let hor = HOR0;
+
+function prep(j) {
+  const i = mod(j, N);
+  const dx = TX[i] - cam.x, dz = TZ[i] - cam.z, c = cam.cos, s = cam.sin;
+  return { i, x: dx * c - dz * s, y: TY[i] - cam.y, z: dx * s + dz * c, rx: RX[i] * c - RZ[i] * s, rz: RX[i] * s + RZ[i] * c };
+}
+function toCam(wx, wy, wz) {
+  const dx = wx - cam.x, dz = wz - cam.z;
+  return [dx * cam.cos - dz * cam.sin, wy - cam.y, dx * cam.sin + dz * cam.cos];
+}
+
+// ořez na near plane + perspektivní projekce
+function project(poly) {
+  const o = [];
+  for (let i = 0; i < poly.length; i++) {
+    const A = poly[i], B = poly[(i + 1) % poly.length];
+    const ain = A[2] >= NEAR, bin = B[2] >= NEAR;
+    if (ain) o.push(A);
+    if (ain !== bin) {
+      const t = (NEAR - A[2]) / (B[2] - A[2]);
+      o.push([A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, NEAR]);
+    }
+  }
+  if (o.length < 3) return null;
+  const r = [];
+  for (const q of o) r.push(CX + q[0] * FX / q[2], hor - q[1] * FY / q[2]);
+  return r;
+}
+
+function quad(pa, pb, o1, o2, a, b, l) {
+  const p = project([
+    [pa.x + pa.rx * o1, pa.y, pa.z + pa.rz * o1],
+    [pa.x + pa.rx * o2, pa.y, pa.z + pa.rz * o2],
+    [pb.x + pb.rx * o2, pb.y, pb.z + pb.rz * o2],
+    [pb.x + pb.rx * o1, pb.y, pb.z + pb.rz * o1],
+  ]);
+  if (p) fillPoly(p, a, b, l);
+}
+
+function drawSprite(spr, cx, cy, cz, fog, recolor) {
+  if (cz < 1) return;
+  const sx = FX / cz * spr.wpp, sy = FY / cz * spr.wpp;
+  const w = spr.w * sx, h = spr.h * sy;
+  if (h < 1) return null;
+  const left = CX + cx * FX / cz - w / 2, bottom = hor - cy * FY / cz, top = bottom - h;
+  const x0 = Math.max(0, Math.floor(left)), x1 = Math.min(W - 1, Math.ceil(left + w) - 1);
+  const y0 = Math.max(0, Math.floor(top)), y1 = Math.min(H - 1, Math.ceil(bottom) - 1);
+  for (let y = y0; y <= y1; y++) {
+    const v = clamp(Math.floor((y + 0.5 - top) / sy), 0, spr.h - 1);
+    const br = (y & 3) << 2;
+    for (let x = x0; x <= x1; x++) {
+      const u = clamp(Math.floor((x + 0.5 - left) / sx), 0, spr.w - 1);
+      let c = spr.d[v * spr.w + u];
+      if (c === 255) continue;
+      if (recolor && c === spr.key) c = recolor;
+      if (fog && BAYER[br | (x & 3)] < fog) c = HAZE;
+      buf[y * W + x] = c;
+    }
+  }
+  return { left, top, sx, sy };
+}
+
+function line(x0, y0, x1, y1, c) {
+  const n = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)));
+  if (n > 2000) return;
+  for (let k = 0; k <= n; k++) {
+    const x = Math.round(x0 + (x1 - x0) * k / n), y = Math.round(y0 + (y1 - y0) * k / n);
+    if (x >= 0 && x < W && y >= 0 && y < H) buf[y * W + x] = c;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hráč, soupeři, fyzika
+// ---------------------------------------------------------------------------
+const LAPS = 3, GOAL_POS = 3;
+const player = { s: 0, d: 2, ry: 0, v: 0, steer: 0, steerVis: 0, gear: 1, rpm: 0, off: false,
+                 running: false, crank: 0, choke: false, handbrake: true, blink: 0, blinkT: 0, flare: 0, catchT: 0, stallRisk: 0 };
+let opps = [];
+let raceTime = 0, finished = 0, demo = true;
+let shake = 0, shakeV = 0, pitch = 0, tread = 0, cloudDrift = 0;
+
+// Stav hry: menu → odpočet → závod ⇄ tankování → cíl / konec
+let state = 'menu', stateT = 0, overReason = '', finishPos = 0, passedWhileFueling = 0;
+const refuel = { type: 0, liters: 0, kcs: 0, cool: false, fullT: 0 };     // 0 = SPECIAL, 1 = SUPER 96; cool = už natankováno, dokud neodjedeš z pumpy
+const FUELS = [{ name: 'SPECIAL', price: 8.0, heat: 1.15, power: 1.0 }, { name: 'SUPER 96', price: 10.5, heat: 1.0, power: 1.08 }];
+const TANK_L = 38;
+
+// roční období: ohřev motoru, výchozí teplota, šance nastartovat
+const SEASONS = {
+  jaro: { ambient: 0.0,    startTemp: 0.35, startP: 0.75 },
+  leto: { ambient: 0.0045, startTemp: 0.55, startP: 0.9 },
+  podzim: { ambient: 0.0,  startTemp: 0.3,  startP: 0.6 },
+  zima: { ambient: -0.004, startTemp: 0.05, startP: 0.12 },
+};
+const SEASON = SEASONS[ENV.season] || SEASONS.jaro;
+// ladění mechaniky (vše za sekundu)
+const TUNE = { heatBase: 0.003, heatRpm: 0.0065, heatHill: 0.09, coolAir: 0.008, coolBase: 0.0015, coolHeater: 0.007,
+               fuelIdle: 0.0003, fuelThrottle: 0.0018, chokeFuel: 0.0008, warmPower: 0.35 };
+
+function resetRace() {
+  player.s = 0; player.d = RURAL ? 1.8 : 2; player.ry = 0; player.v = 0; player.steer = 0;
+  player.running = demo; player.crank = 0; player.choke = false; player.handbrake = !demo; player.blink = 0; player.flare = 0; player.catchT = 0;
+  opps = OPP_PAINTS.map((col, k) => ({
+    s: 12 + k * 11, d: (k % 2 ? -1 : 1) * (RURAL ? 1.8 : 2.5), v: 0, col,
+    skill: [0.87, 0.83, 0.9, 0.8, 0.85][k], yieldT: 0,
+    pitLap: 1 + Math.floor(Math.random() * (LAPS - 1)), pitDone: false, stop: 0,
+    startDelay: ENV.season === 'zima' ? 3 + Math.random() * 12 : ENV.season === 'leto' ? 0.5 + Math.random() * 2 : 1 + Math.random() * 4,
+    temp: SEASON.startTemp, heatK: 0.7 + Math.random() * 1.1, boil: 0, laneD: (k % 2 ? -1 : 1) * (RURAL ? 1.8 : 2.5),
+  }));
+  cockpit.waterTemp = SEASON.startTemp; cockpit.fuel = 0.55; cockpit.battery = 1; kanystr = 2; drops.length = 0; wiper.mode = 0; wiper.phase = 0;
+  resetPolice(); fines = 0;
+  raceTime = 0; finished = 0;
+}
+
+const turnRate = v => Math.max(0.01, 1.5 * Math.min(1, v / 6) / (1 + v / 45));
+
+function targetSpeed(s, latA) {
+  let best = CAR.vmax;
+  for (let d = 0; d <= 180; d += 6) {
+    const k = Math.abs(trackAt(s + d).k);
+    const vc = k > 1e-4 ? Math.sqrt(latA / k) : CAR.vmax;
+    best = Math.min(best, Math.sqrt(vc * vc + 2 * 22 * d));
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// Zvuk (Web Audio, vše syntetizované): motor, startér, dveře, pára, vítr, tráva, stojan
+// ---------------------------------------------------------------------------
+const audio = { ctx: null, muted: false, lastLiters: 0 };
+
+function noiseBuffer(ac, sec) {
+  const b = ac.createBuffer(1, ac.sampleRate * sec, ac.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  return b;
+}
+
+function audioInit() {
+  if (audio.ctx) { audio.ctx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  const ac = audio.ctx = new AC();
+  const master = audio.master = ac.createGain(); master.gain.value = 0.55; master.connect(ac.destination);
+  audio.noise = noiseBuffer(ac, 2);
+  const loopNoise = () => { const n = ac.createBufferSource(); n.buffer = audio.noise; n.loop = true; n.start(); return n; };
+  const gain = (v, to) => { const g = ac.createGain(); g.gain.value = v; g.connect(to); return g; };
+
+  // motor: pila (zapalování) + obdélník o oktávu níž (chraplavost) + šum výfuku → zkreslení → dolní propust
+  const lp = audio.engLP = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 400; lp.Q.value = 4;
+  const engGain = audio.engGain = gain(0, master);
+  lp.connect(engGain);
+  const shaper = ac.createWaveShaper(), curve = new Float32Array(1024);
+  for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; curve[i] = Math.tanh(x * 2.5); }
+  shaper.curve = curve; shaper.connect(lp);
+  const o1 = audio.o1 = ac.createOscillator(); o1.type = 'sawtooth'; o1.connect(gain(0.5, shaper)); o1.start();
+  const o2 = audio.o2 = ac.createOscillator(); o2.type = 'square'; o2.connect(gain(0.35, shaper)); o2.start();
+  const exBP = audio.exBP = ac.createBiquadFilter(); exBP.type = 'bandpass'; exBP.Q.value = 1.5;
+  loopNoise().connect(exBP); exBP.connect(gain(0.6, shaper));
+  // nerovnoměrný chod: pomalé kolísání hlasitosti (tremolo) – typický „rachot" škodovky
+  const lfo = audio.lfo = ac.createOscillator(); lfo.type = 'triangle'; lfo.frequency.value = 7;
+  const lfoAmt = audio.lfoAmt = ac.createGain(); lfoAmt.gain.value = 0.08; lfo.connect(lfoAmt); lfoAmt.connect(engGain.gain); lfo.start();
+
+  // startér: nízké elektrické vrčení (pila + obdélník), drnčení pastorku v ozubení
+  const st = audio.st = ac.createOscillator(); st.type = 'sawtooth'; st.frequency.value = 90;
+  const st2 = audio.st2 = ac.createOscillator(); st2.type = 'square'; st2.frequency.value = 180;
+  const stLP = ac.createBiquadFilter(); stLP.type = 'lowpass'; stLP.frequency.value = 650; stLP.Q.value = 3;
+  audio.stGain = gain(0, master); st.connect(stLP); st2.connect(gain(0.35, stLP)); stLP.connect(audio.stGain); st.start(); st2.start();
+  const grind = ac.createBiquadFilter(); grind.type = 'bandpass'; grind.frequency.value = 1400; grind.Q.value = 2;
+  loopNoise().connect(grind); grind.connect(gain(0.25, audio.stGain));
+  // klepání ventilů (rozvod OHV): šum ve výškách klíčovaný obdélníkem v rytmu vačkového hřídele
+  const tk = ac.createBiquadFilter(); tk.type = 'bandpass'; tk.frequency.value = 4200; tk.Q.value = 4;
+  audio.tick = gain(0, master); loopNoise().connect(tk);
+  const tkVca = ac.createGain(); tkVca.gain.value = 0; tk.connect(tkVca); tkVca.connect(audio.tick);
+  const tkLfo = audio.tickLfo = ac.createOscillator(); tkLfo.type = 'square'; tkLfo.frequency.value = 12; tkLfo.connect(tkVca.gain); tkLfo.start();
+
+  // pára (syčení), vítr, drnčení trávy
+  const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 2500;
+  loopNoise().connect(hp); audio.hiss = gain(0, master); hp.connect(audio.hiss);
+  const wind = ac.createBiquadFilter(); wind.type = 'bandpass'; wind.frequency.value = 700; wind.Q.value = 0.7;
+  loopNoise().connect(wind); audio.wind = gain(0, master); wind.connect(audio.wind);
+  const rum = ac.createBiquadFilter(); rum.type = 'lowpass'; rum.frequency.value = 160;
+  loopNoise().connect(rum); audio.rumble = gain(0, master); rum.connect(audio.rumble);
+  const rn = ac.createBiquadFilter(); rn.type = 'highpass'; rn.frequency.value = 1200;
+  loopNoise().connect(rn); audio.rainG = gain(0, master); rn.connect(audio.rainG);
+  const sir = audio.siren = ac.createOscillator(); sir.type = 'square'; sir.frequency.value = 660;
+  const sirBP = ac.createBiquadFilter(); sirBP.type = 'bandpass'; sirBP.frequency.value = 1000; sirBP.Q.value = 1.5;
+  audio.sirenGain = gain(0, master); sir.connect(sirBP); sirBP.connect(audio.sirenGain); sir.start();
+}
+
+// krátký zvuk ze šumu/tónu s obálkou
+function blip({ freq = 0, type = 'sine', noise = false, filter = 'bandpass', fFreq = 1000, q = 1, vol = 0.5, dur = 0.2, delay = 0, slide = 0, duck = false }) {
+  const ac = audio.ctx; if (!ac || audio.muted) return;
+  const t = ac.currentTime + delay;
+  if (duck) audio.duckUntil = Math.max(audio.duckUntil || 0, t + dur + 0.15);   // na chvíli ztiš motor
+  const g = ac.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur); g.connect(audio.master);
+  let src;
+  if (noise) { src = ac.createBufferSource(); src.buffer = audio.noise; }
+  else { src = ac.createOscillator(); src.type = type; src.frequency.setValueAtTime(freq, t); if (slide) src.frequency.exponentialRampToValueAtTime(slide, t + dur); }
+  const f = ac.createBiquadFilter(); f.type = filter; f.frequency.value = fFreq; f.Q.value = q;
+  src.connect(f); f.connect(g); src.start(t); src.stop(t + dur + 0.05);
+}
+
+// plechové bouchnutí dveří: tupý úder + plechový dozvuk + cvaknutí zámku
+function soundDoor() {
+  blip({ freq: 95, type: 'sine', slide: 45, filter: 'lowpass', fFreq: 300, vol: 0.9, dur: 0.25 });
+  blip({ noise: true, fFreq: 180, q: 2, vol: 0.8, dur: 0.18 });
+  blip({ noise: true, fFreq: 1400, q: 8, vol: 0.25, dur: 0.35, delay: 0.01 });   // plech
+  blip({ noise: true, fFreq: 3500, q: 4, vol: 0.3, dur: 0.04, delay: 0.06 });    // zámek
+}
+// píšťalka příslušníka: dva trylky
+function soundWhistle() {
+  const ac = audio.ctx; if (!ac || audio.muted) return;
+  for (const [d0, len] of [[0, 0.25], [0.35, 0.6]]) {
+    const t = ac.currentTime + d0, o = ac.createOscillator(), g = ac.createGain(), lf = ac.createOscillator(), lg = ac.createGain();
+    o.type = 'sine'; o.frequency.value = 2600; lf.frequency.value = 28; lg.gain.value = 160;
+    lf.connect(lg); lg.connect(o.frequency);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.35, t + 0.02); g.gain.setValueAtTime(0.35, t + len - 0.05); g.gain.linearRampToValueAtTime(0, t + len);
+    o.connect(g); g.connect(audio.master); o.start(t); lf.start(t); o.stop(t + len + 0.05); lf.stop(t + len + 0.05);
+  }
+  audio.duckUntil = Math.max(audio.duckUntil || 0, ac.currentTime + 1.1);
+}
+
+// cvaknutí elektromagnetu startéru
+function soundSolenoid() {
+  blip({ noise: true, fFreq: 2800, q: 5, vol: 0.45, dur: 0.03 });
+  blip({ freq: 140, type: 'square', filter: 'lowpass', fFreq: 400, vol: 0.4, dur: 0.06 });
+}
+// prsknutí: pár nepravidelných zážehů, motor nechytne
+function soundSputter() {
+  for (let k = 0; k < 3; k++) blip({ noise: true, filter: 'lowpass', fFreq: 260, q: 1, vol: 0.7, dur: 0.09, delay: k * (0.11 + Math.random() * 0.08) });
+}
+// chcípnutí: otáčky spadnou, pár škytnutí
+function soundStall() {
+  blip({ freq: 38, type: 'sawtooth', slide: 12, filter: 'lowpass', fFreq: 220, vol: 0.6, dur: 0.6 });
+  for (let k = 0; k < 2; k++) blip({ noise: true, filter: 'lowpass', fFreq: 200, vol: 0.5, dur: 0.08, delay: 0.15 + k * 0.22 });
+}
+// houkačka: plechový dvojtón
+function soundHorn() {
+  blip({ freq: 415, type: 'square', filter: 'bandpass', fFreq: 900, q: 2, vol: 0.75, dur: 0.5, duck: true });
+  blip({ freq: 520, type: 'square', filter: 'bandpass', fFreq: 1100, q: 2, vol: 0.65, dur: 0.5 });
+}
+// náraz: tupá rána + plechové drnčení
+function soundCrash(impact) {
+  const v = Math.min(1, 0.3 + impact * 0.05);
+  blip({ noise: true, filter: 'lowpass', fFreq: 300, vol: v, dur: 0.25 });
+  blip({ freq: 70, type: 'sine', slide: 35, filter: 'lowpass', fFreq: 200, vol: v, dur: 0.3 });
+  for (let k = 0; k < 4; k++) blip({ noise: true, fFreq: 1200 + Math.random() * 2500, q: 9, vol: v * 0.4, dur: 0.15, delay: 0.03 + k * 0.05 });
+}
+function soundClick() { blip({ noise: true, fFreq: 2500, q: 6, vol: 0.25, dur: 0.03 }); }
+
+function audioUpdate() {
+  const ac = audio.ctx; if (!ac) return;
+  const t = ac.currentTime, p = player, k = 0.05;
+  const silent = audio.muted || state === 'menu';
+  const thr = (keys.ArrowUp || keys.KeyW) && state === 'race' ? 1 : 0;
+  // motor: frekvence zapalování 4válce = ot/min / 60 × 2
+  const rpmReal = p.running ? 750 + p.rpm * 5000 : (p.crank > 0 ? 180 + cockpit.battery * 80 : 0);
+  const f = Math.max(8, rpmReal / 30);
+  audio.o1.frequency.setTargetAtTime(f * (1 + (Math.random() - 0.5) * 0.02), t, 0.03);
+  audio.o2.frequency.setTargetAtTime(f / 2, t, 0.03);
+  audio.exBP.frequency.setTargetAtTime(f * 3, t, 0.05);
+  audio.lfo.frequency.setTargetAtTime(Math.max(3, f / 4), t, 0.1);
+  audio.engLP.frequency.setTargetAtTime(250 + p.rpm * 1200 + thr * 900, t, k);
+  const duckK = t < (audio.duckUntil || 0) ? 0.45 : 1;
+  const engVol = (silent ? 0 : p.running ? 0.22 + thr * 0.18 + p.rpm * 0.1 : (p.crank > 0 ? 0.08 : 0)) * duckK;
+  audio.engGain.gain.setTargetAtTime(engVol, t, duckK < 1 ? 0.03 : k);
+  // startér: kvílení + komprese (s vybitou baterií pomaleji)
+  const cranking = !silent && p.crank > 0 && !p.running;
+  // komprese: při každém taktu válce startér citelně zpomalí a ztlumí se („hr-hr-hr"), s vybitou baterií pomaleji
+  const comp = 3.2 + cockpit.battery * 2.6;
+  const ph = t * comp, dip = Math.pow(Math.abs(Math.sin(ph * Math.PI)), 3) * (0.85 + 0.3 * Math.sin(ph * 1.3));
+  const sf = (70 + cockpit.battery * 45) * (1 - 0.45 * dip);
+  audio.st.frequency.setTargetAtTime(sf, t, 0.008);
+  audio.st2.frequency.setTargetAtTime(sf * 2, t, 0.008);
+  audio.stGain.gain.setTargetAtTime(cranking ? 0.06 + 0.3 * (1 - dip) : 0, t, 0.008);
+  if (cranking && !audio.wasCranking) soundSolenoid();
+  audio.wasCranking = cranking;
+  // klepání ventilů na volnoběh a v nízkých otáčkách
+  audio.tickLfo.frequency.setTargetAtTime(Math.max(4, f * 0.5), t, 0.05);
+  audio.tick.gain.setTargetAtTime(!silent && p.running ? (0.05 + 0.04 * (1 - p.rpm)) * duckK : 0, t, 0.05);
+  // relé blinkru: tik-tak
+  const bOn = player.blink && Math.floor(performance.now() / 350) % 2 === 0;
+  if (player.blink && bOn !== audio.lastBlink) { blip({ noise: true, fFreq: bOn ? 3000 : 2200, q: 8, vol: 0.5, dur: 0.035, duck: true }); blip({ freq: bOn ? 900 : 700, type: 'square', filter: 'bandpass', fFreq: 1500, q: 3, vol: 0.12, dur: 0.02 }); }
+  audio.lastBlink = bOn;
+  // pára, vítr, tráva
+  let boilNear = 0;
+  for (const o of opps) if (o.boil > 0) { const rel = Math.abs(mod(o.s - p.s + L / 2, L) - L / 2); boilNear = Math.max(boilNear, Math.max(0, 1 - rel / 60)); }
+  const hiss = Math.max(cockpit.waterTemp > 0.82 ? (cockpit.waterTemp - 0.82) * 1.5 : 0, boilNear * 0.12);
+  audio.hiss.gain.setTargetAtTime(silent ? 0 : hiss, t, 0.2);
+  audio.wind.gain.setTargetAtTime(silent ? 0 : Math.min(0.12, p.v / 40 * 0.1) * duckK, t, 0.05);
+  audio.rumble.gain.setTargetAtTime(silent ? 0 : (p.off ? Math.min(0.6, p.v / 20) : 0), t, 0.05);
+  audio.rainG.gain.setTargetAtTime(silent ? 0 : rain * 0.1 + snow * 0.02, t, 0.3);
+  // siréna VB: střídání dvou tónů, hlasitost podle vzdálenosti
+  const sirenOn = !silent && police.state === 'chase';
+  const pd = Math.abs(p.s - police.s), sv = sirenOn ? Math.max(0.02, 0.22 * (1 - pd / 700)) : 0;
+  audio.siren.frequency.setTargetAtTime(Math.floor(t / 0.55) % 2 ? 660 : 880, t, 0.01);
+  audio.sirenGain.gain.setTargetAtTime(sv, t, 0.05);
+  // stojan: cvaknutí počítadla po každé desetině litru
+  if (state === 'refuel' && refuel.liters - audio.lastLiters >= 0.1) { soundClick(); audio.lastLiters = refuel.liters; }
+  if (state !== 'refuel') audio.lastLiters = 0;
+}
+
+// houkačka: soupeř těsně před tebou v tvém pruhu uhne
+function horn() {
+  soundHorn();
+  for (const o of opps) {
+    const rel = mod(o.s - player.s + L / 2, L) - L / 2;
+    if (rel > 2 && rel < 45 && Math.abs(o.d - player.d) < 2.2 && !o.boil) o.yieldT = 3 + Math.random() * 2;
+  }
+}
+
+// Veřejná bezpečnost: stojí v obci, při překročení 60 km/h nebo bouračce tě honí
+const police = { vb: true, s: 0, d: 0, v: 0, col: 25, state: 'parked', catchT: 0, giveUpT: 0, yaw: 0, laneD: 0 };
+let fineT = 0, fines = 0;
+const FINE_SCENE = 4.2;   // nejdřív scéna zastavení (VB před tebou, maják, příslušník jde k oknu), pak blok
+function resetPolice() {
+  Object.assign(police, { s: VB_VILLAGE * L + 25, d: ROAD_W / 2 + 1.6, v: 0, state: 'parked', catchT: 0, giveUpT: 0, yaw: 0 });
+}
+function startChase(reason) {
+  if (police.state === 'chase' || police.state === 'gone' || demo) return;
+  police.state = 'chase'; police.reason = reason; police.giveUpT = 0; police.catchT = 0;
+  if (police.s > player.s + 120) police.s = player.s - 160;          // přijede zezadu
+}
+function updatePolice(dt) {
+  const p = player, P = police;
+  if (demo || state === 'countdown') return;
+  const inV = VILLAGE_AT && VILLAGE_AT[Math.floor(mod(p.s, L) / DS) % N] >= 0;
+  if (P.state === 'parked') {
+    // radar: projedeš kolem stojící VB v obci rychleji než 60 km/h
+    const rel = mod(p.s - P.s + L / 2, L) - L / 2;
+    if (rel > 0 && rel < 25 && inV && p.v * 3.6 > 62) startChase('RYCHLOST V OBCI');
+    if (P.state === 'parked') { P.s = Math.floor(p.s / L) * L + VB_VILLAGE * L + 25; return; }
+  }
+  if (P.state === 'chase') {
+    const gap = p.s - P.s;                                            // kladné = VB za tebou
+    // daleko: dohání; blízko za tebou: předjíždí vlevo; před tebou: zpomaluje a nutí tě zastavit
+    let tv = Math.min(targetSpeed(P.s, 26), 40) + clamp(gap / 40, 0, 5);
+    if (gap < 25 && gap > 0) tv = p.v + 4;
+    else if (gap <= 0) tv = Math.max(0, p.v - 4);
+    P.v += (P.v < tv ? CAR.acc * 1.3 : -24) * dt;
+    P.v = Math.max(0, P.v);
+    P.s += P.v * dt;
+    const lane = gap > 6 && gap < 40 ? p.d - 2.6 : gap <= 6 ? p.d : 1.8;
+    P.d += (lane - P.d) * Math.min(1, dt * 2);
+    if (Math.abs(gap) < 14) { P.catchT += dt; if (P.catchT > 1.6 || (p.v < 3 && gap < 0)) { setState('fine'); fineT = 0; fines++; P.state = 'stopping'; P.d = p.d - 0.8; P.s = p.s + 14; } }
+    else P.catchT = Math.max(0, P.catchT - dt * 0.5);
+    if (gap > 650) { P.giveUpT += dt; if (P.giveUpT > 6) P.state = 'gone'; } else P.giveUpT = 0;
+  } else if (P.state === 'stopping') {
+    P.v = 0; P.yaw += (0.35 - P.yaw) * Math.min(1, dt * 2);
+  } else if (P.state === 'gone') {
+    P.s = -1e9;
+  }
+}
+
+function leavePump() { refuel.cool = true; setState('race'); }
+
+function setState(st) { state = st; stateT = 0; demo = st === 'menu'; }
+
+const keys = {};
+let helpOpen = false;
+
+// stěrače (X: vyp → cyklovač → pomalu → rychle, Z: ostřikovač) a počasí (kapky/vločky na skle)
+const WIPER_MODES = ['VYP', 'CYKLOVAČ', 'POMALU', 'RYCHLE'];
+const wiper = { mode: 0, phase: 0, ang: 0, prevAng: 0, wash: 0, pauseT: 0 };
+const W_REST = 172, W_MAX = 68, W_LEN = 96, W_PIVOTS = [[106, 128], [212, 128]];
+const drops = [], flakes = [];
+let rain = 0, snow = 0, kanystr = 2, pourT = 0;
+function weatherAt(t) {
+  const se = ENV.season, m = (a, b, per) => { const x = t % per; return x > a && x < b ? Math.min(1, (x - a) / 6, (b - x) / 6) : 0; };
+  if (ENV.night) return { rain: 0.35, snow: 0 };
+  if (se === 'zima') return { rain: 0, snow: 0.7 };
+  if (se === 'leto') return { rain: m(110, 150, 200), snow: 0 };
+  return { rain: m(50, 100, 150) * 0.8, snow: 0 };
+}
+function updateWeather(dt) {
+  const w = weatherAt(raceTime + (demo ? performance.now() / 1000 : 0));
+  rain = w.rain; snow = w.snow;
+  // stěrače: fáze 0→1 = jeden kmit tam a zpět
+  const speed = [0, 1 / 1.6, 1 / 1.6, 1 / 0.85][wiper.mode] || (wiper.wash > 0 ? 1 / 1.2 : 0);
+  wiper.prevAng = wiper.ang;
+  if (speed || wiper.phase > 0) {
+    if (wiper.mode === 1 && wiper.phase === 0) { wiper.pauseT += dt; if (wiper.pauseT < 3) return finishDrops(dt); wiper.pauseT = 0; }
+    const before = wiper.phase;
+    wiper.phase += dt * (speed || 1 / 1.6);
+    if (Math.random() < dt * 1.5 && (rain + snow) < 0.1) blip({ freq: 1400 + Math.random() * 600, type: 'triangle', filter: 'bandpass', fFreq: 1800, q: 6, vol: 0.12, dur: 0.12 });   // vrzání po suchém skle
+    if (before < 0.5 && wiper.phase >= 0.5) blip({ noise: true, filter: 'lowpass', fFreq: 600, vol: 0.4, dur: 0.07, duck: true });
+    if (wiper.phase >= 1) { wiper.phase = (wiper.mode >= 2 || wiper.wash > 0) ? wiper.phase - 1 : 0; blip({ noise: true, filter: 'lowpass', fFreq: 600, vol: 0.4, dur: 0.07, duck: true }); }
+  }
+  wiper.ang = (1 - Math.cos(wiper.phase * Math.PI * 2)) / 2;
+  finishDrops(dt);
+}
+function finishDrops(dt) {
+  if (wiper.wash > 0) wiper.wash -= dt;
+  const p = player, inside = state !== 'refuel';
+  // nové kapky / vločky na skle (víc při rychlosti)
+  const rate = (rain * 50 + snow * 25) * (0.4 + p.v / 40) * dt;
+  for (let k = 0; k < rate || Math.random() < rate - k; k++) {
+    if (drops.length > 420 || !inside) break;
+    drops.push({ x: 40 + Math.random() * 240, y: 20 + Math.random() * 104, s: snow > 0 ? 1 : (Math.random() < 0.3 ? 2 : 1), snow: snow > 0 });
+  }
+  if (wiper.wash > 0) for (let k = 0; k < 6; k++) drops.push({ x: 60 + Math.random() * 200, y: 70 + Math.random() * 54, s: 2, wash: true });
+  // stírání: kapky v oblouku, který lišty právě přejely
+  const a0 = W_REST - (W_REST - W_MAX) * wiper.prevAng, a1 = W_REST - (W_REST - W_MAX) * wiper.ang;
+  if (Math.abs(a1 - a0) > 0.01) {
+    const lo = Math.min(a0, a1) - 3, hi = Math.max(a0, a1) + 3;
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      for (const [px, py] of W_PIVOTS) {
+        const dx = d.x - px, dy = py - d.y, r = Math.hypot(dx, dy), ang = Math.atan2(dy, dx) * 180 / Math.PI;
+        if (r > W_LEN * 0.3 && r < W_LEN + 2 && ang >= lo && ang <= hi) { drops.splice(i, 1); break; }
+      }
+    }
+  }
+  // stékání kapek a sesuv vloček rychlostí
+  for (const d of drops) if (!d.snow && Math.random() < dt * 2) d.y += 1;
+  for (let i = drops.length - 1; i >= 0; i--) if (drops[i].y > 126 || (drops[i].wash && Math.random() < dt * 0.6)) drops.splice(i, 1);
+  // padající déšť / sníh před autem
+  const fall = (rain * 60 + snow * 70) * dt;
+  for (let k = 0; k < fall || Math.random() < fall - k; k++) if (flakes.length < 260) flakes.push({ x: Math.random() * W, y: 14 + Math.random() * 30, life: 0 });
+  for (const f of flakes) {
+    f.life += dt;
+    if (snow) { f.y += dt * (14 + p.v * 0.4); f.x += (f.x - 160) * dt * (0.2 + p.v / 60) + Math.sin(f.life * 3) * 0.3; }
+    else { f.y += dt * 180; f.x += (f.x - 160) * dt * (p.v / 50); }
+  }
+  for (let i = flakes.length - 1; i >= 0; i--) if (flakes[i].y > 128 || flakes[i].x < 0 || flakes[i].x >= W) flakes.splice(i, 1);
+}
+addEventListener('keydown', e => {
+  if (e.repeat && !/Arrow|Space/.test(e.code)) { e.preventDefault(); return; }
+  keys[e.code] = true;
+  const c = e.code;
+  audioInit();
+  if (c === 'KeyM') { audio.muted = !audio.muted; }
+  if (c === 'F1' || c === 'Slash') { helpOpen = !helpOpen; e.preventDefault(); return; }
+  if (helpOpen && c === 'Escape') { helpOpen = false; return; }
+  if (c === 'KeyP') setPalette((palIdx + 1) % PAL_NAMES.length);
+  if (state === 'menu') {
+    const ids = Object.keys(PAINTS);
+    if (c === 'ArrowLeft' || c === 'ArrowRight') {
+      PAINT_ID = ids[mod(ids.indexOf(PAINT_ID) + (c === 'ArrowRight' ? 1 : -1), ids.length)];
+      setPaints();
+    } else if (c === 'KeyE') {
+      const envs = ['venkov', 'venkov_soumrak', 'venkov_zima', 'venkov_noc'];
+      const cur = envs.indexOf(Q.get('env') || 'venkov');
+      location.search = '?env=' + envs[(cur + 1) % envs.length] + '&paint=' + PAINT_ID;
+    } else if (c === 'Enter') { setState('countdown'); resetRace(); soundDoor(); }
+  } else {
+    if (c === 'Escape') { setState('menu'); resetRace(); }
+    if (c === 'KeyH') cockpit.heaterOn = !cockpit.heaterOn;
+    if (c === 'KeyC') player.choke = !player.choke;
+    if (c === 'KeyL') cockpit.lights = !cockpit.lights;
+    if (c === 'KeyX') { wiper.mode = (wiper.mode + 1) % 4; soundClick(); }
+    if (c === 'KeyZ') { wiper.wash = 2.5; blip({ freq: 220, type: 'sawtooth', filter: 'lowpass', fFreq: 500, vol: 0.25, dur: 0.7, duck: true }); blip({ noise: true, fFreq: 2200, q: 1, vol: 0.45, dur: 0.8, delay: 0.1 }); }
+    if (c === 'KeyB') player.handbrake = !player.handbrake;
+    if (c === 'KeyQ' || c === 'KeyE') { const b = c === 'KeyQ' ? -1 : 1; player.blink = player.blink === b ? 0 : b; player.blinkT = 0; }
+    if (c === 'Space' && state === 'race') horn();
+    if (state === 'refuel') {
+      if (c === 'KeyT') refuel.type = 1 - refuel.type;
+      if (c === 'Enter' || c === 'ArrowUp') leavePump();
+    }
+    if ((state === 'finish' || state === 'over') && c === 'Enter') { setState('countdown'); resetRace(); soundDoor(); }
+  }
+  if (c.startsWith('Arrow') || c === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+
+// motor: startování klíčkem (K), sytič (C), ohřev/chlazení, palivo
+function updateEngine(dt, thr) {
+  const p = player, cp = cockpit;
+  // posuvníky topení jedou k cíli (H)
+  const ht = cp.heaterOn ? 1 : 0.15;
+  cp.heatTemp += (ht - cp.heatTemp) * Math.min(1, dt * 3);
+  cp.heatFan += ((cp.heaterOn ? 1 : 0.3) - cp.heatFan) * Math.min(1, dt * 3);
+
+  if (!p.running) {
+    // startování: drž K, každý pokus ~1,2 s, baterie se vybíjí
+    if (keys.KeyK && cp.fuel > 0 && cp.battery > 0.05 && state !== 'refuel') {
+      p.crank += dt;
+      cp.battery = Math.max(0, cp.battery - dt * 0.06);
+      shakeV += (Math.random() - 0.5) * 40;
+      if (p.crank >= 1.2) {
+        p.crank = 0;
+        let chance = SEASON.startP * (0.4 + 0.6 * cp.battery);
+        if (p.choke && cp.waterTemp < 0.4) chance += 0.35;
+        if (!p.choke && cp.waterTemp < 0.2) chance *= 0.5;
+        if (cp.waterTemp > 0.97) chance = 0;                // přehřátý motor nechytne
+        const r = Math.random();
+        if (r < chance) {
+          p.running = true; p.flare = 1; p.catchT = 0;
+          // studený motor bez sytiče často chytne jen na chvilku a chcípne
+          p.stallRisk = cp.waterTemp < 0.3 && !p.choke ? (ENV.season === 'zima' ? 0.75 : 0.4) : 0.05;
+        } else if (r < chance + 0.3) soundSputter();       // prskne, ale nechytne
+      }
+    } else p.crank = 0;
+    cp.battery = Math.min(1, cp.battery + dt * 0.01);
+  } else {
+    cp.battery = Math.min(1, cp.battery + dt * 0.03);
+    p.catchT += dt;
+    p.flare = Math.max(0, p.flare - dt * 0.8);
+    // první vteřiny po nastartování: může chcípnout
+    if (p.catchT < 2.5 && p.stallRisk > 0 && Math.random() < p.stallRisk * dt * 0.9) { stall(); }
+    // studený motor bez sytiče chcípe na volnoběh / při zastavení
+    if (cp.waterTemp < 0.3 && !p.choke && p.v < 3 && !(keys.ArrowUp || keys.KeyW) && Math.random() < dt * 0.12) stall();
+  }
+
+  // teplota vody
+  const slope = (trackAt(p.s + 8).y - trackAt(p.s - 8).y) / 16;
+  const fuelHeat = FUELS[refuel.type].heat;
+  let heat = 0;
+  if (p.running) heat = (TUNE.heatBase + TUNE.heatRpm * p.rpm * p.rpm * (0.3 + thr)) * fuelHeat
+                       + thr * Math.max(0, slope) * TUNE.heatHill + SEASON.ambient;
+  const air = Math.min(1, p.v / 35);
+  const cool = (TUNE.coolBase + TUNE.coolAir * air + TUNE.coolHeater * cp.heatTemp * cp.heatFan) * Math.max(0, cp.waterTemp - 0.25) / 0.45
+             + (p.running ? 0 : 0.004);
+  cp.waterTemp = clamp(cp.waterTemp + (heat - cool) * dt, 0, 1);
+  if (p.handbrake && p.running) cp.waterTemp += thr * 0.004 * dt;
+  if (cp.waterTemp >= 1 && p.running) { stall(); }   // přehřátý motor chcípne
+
+  // palivo
+  if (p.running) {
+    cp.fuel = Math.max(0, cp.fuel - (TUNE.fuelIdle + TUNE.fuelThrottle * thr * (0.4 + p.rpm) + (p.choke ? TUNE.chokeFuel : 0)) * dt);
+    if (cp.fuel <= 0) p.running = false;
+  }
+}
+
+function stall() {
+  const p = player;
+  if (!p.running) return;
+  p.running = false; p.stallRisk = 0;
+  soundStall();
+}
+
+// výkon motoru 0–1: studený motor slabý, přehřátý slabší, sytič na teplém motoru škodí
+function enginePower() {
+  const p = player, t = cockpit.waterTemp;
+  if (!p.running) return 0;
+  let pw = FUELS[refuel.type].power;
+  if (t < 0.35) pw *= 1 - TUNE.warmPower * (0.35 - t) / 0.35;
+  if (t > 0.85) pw *= 1 - (t - 0.85) * 3;
+  if (p.choke && t > 0.4) pw *= 0.85;
+  if (p.handbrake) pw *= 0.45;
+  return pw;
+}
+
+function update(dt) {
+  const p = player;
+  stateT += dt;
+  if (state === 'countdown') {
+    if (STILL || stateT > 3) setState('race');
+  }
+  const tr = trackAt(p.s);
+  let steerIn = 0, thr = 0, brk = 0;
+  const control = state === 'race';
+
+  if (demo || (SIM && control)) {
+    const tv = targetSpeed(p.s, 20);
+    thr = p.v < tv ? 1 : 0;
+    brk = p.v > tv + 2 ? 1 : 0;
+    const desRy = clamp(((RURAL ? 1.8 : 1.5) - p.d) * 0.05, -0.25, 0.25);
+    steerIn = clamp((tr.k * p.v + (desRy - p.ry) * 2.5) / turnRate(p.v), -1, 1);
+    p.steer = steerIn;
+    if (demo) { p.running = true; cockpit.fuel = Math.max(cockpit.fuel, 0.5); cockpit.waterTemp = Math.min(cockpit.waterTemp, 0.6); }
+  } else if (control) {
+    steerIn = (keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0);
+    thr = keys.ArrowUp || keys.KeyW ? 1 : 0;
+    brk = keys.ArrowDown || keys.KeyS ? 1 : 0;
+    p.steer += (steerIn - p.steer) * Math.min(1, dt * 7);
+  } else {
+    brk = state === 'countdown' || state === 'refuel' ? 1 : 0.4;
+    p.steer *= 0.9;
+  }
+
+  if (!demo) updateEngine(dt, thr);
+  const pw = demo ? 1 : enginePower();
+
+  // podélná dynamika
+  const acc = thr * pw * CAR.acc * (1 - p.v / (CAR.vmax * 1.05)) - (p.handbrake && !demo ? 3 : 0);
+  p.v += (acc - brk * 30 - 0.00035 * p.v * p.v - 0.4) * dt;
+  const nearPump = Math.abs(mod(p.s - PUMP_S + L / 2, L) - L / 2) < 30;
+  p.off = Math.abs(p.d) > ROAD_W / 2 + 0.3 && !(nearPump && p.d > 0 && p.d < ROAD_W / 2 + 12);
+  if (p.off) p.v -= (p.v > 22 ? 16 : 3) * dt;
+  p.v = Math.max(0, p.v);
+
+  // řízení: natočení vůči trati, trať se pod autem stáčí
+  const ds = p.v * Math.cos(p.ry) * dt;
+  p.ry += p.steer * turnRate(p.v) * dt - tr.k * ds;
+  p.ry = clamp(p.ry, -1.2, 1.2);
+  p.s += ds;
+  p.d += p.v * Math.sin(p.ry) * dt;
+  const lim = ROAD_W / 2 + GRASS_W - 4;
+  if (Math.abs(p.d) > lim) { p.d = Math.sign(p.d) * lim; p.v *= 0.96; p.ry *= 0.9; }
+
+  // převody a otáčky (volnoběh, když motor běží a auto stojí)
+  p.gear = 1;
+  const G = CAR.gears;
+  while (p.gear < G.length - 1 && p.v > G[p.gear] * 0.96) p.gear++;
+  const lo = G[p.gear - 1] * 0.75, hi = G[p.gear];
+  p.rpm = p.running ? clamp(0.25 + 0.75 * (p.v - lo) / (hi - lo), 0.15 + thr * 0.1 + p.flare * 0.4, 1) : (p.crank > 0 ? 0.05 + Math.random() * 0.05 : 0);
+  p.steerVis += (p.steer - p.steerVis) * Math.min(1, dt * 12);
+  if (p.blink) { p.blinkT += dt; if (p.blinkT > 8) p.blink = 0; }
+
+  // tankování: v zóně pumpy pod 20 km/h vpravo → tankovací obrazovka
+  const pumpRel = mod(p.s - PUMP_S + L / 2, L) - L / 2;
+  if (Math.abs(pumpRel) > 45) refuel.cool = false;
+  if (state === 'race' && !refuel.cool && pumpRel > -30 && pumpRel < 20 && p.v < 9.8) {
+    setState('refuel'); refuel.liters = 0; refuel.kcs = 0; refuel.fullT = 0; passedWhileFueling = 0; p.v = 0; kanystr = 2;
+  }
+  if (state === 'refuel') {
+    if (cockpit.fuel < 1) {                                  // tankuje se samo, ~4 l za sekundu
+      const dl = Math.min(dt * 4, (1 - cockpit.fuel) * TANK_L);
+      cockpit.fuel = Math.min(1, cockpit.fuel + dl / TANK_L);
+      refuel.liters += dl; refuel.kcs += dl * FUELS[refuel.type].price;
+    } else if ((refuel.fullT += dt) > 1.5) leavePump();      // plná nádrž → sám odjedeš
+    if (keys.KeyV) cockpit.waterTemp = Math.max(0.3, cockpit.waterTemp - dt * 0.12);
+  }
+
+  // soupeři
+  for (const o of opps) {
+    if (state === 'countdown' || state === 'menu' && !demo) continue;
+    if (!demo && raceTime < o.startDelay) continue;           // v zimě některým nechytne motor
+    const lap = Math.floor(o.s / L);
+    const toPump = lap * L + PUMP_S - o.s;
+    let tv = Math.min(targetSpeed(o.s, 20) * o.skill, 34.5 * o.skill + 1);
+    if (o.temp < 0.35) tv *= 0.85;                              // studený motor táhne slabě
+    if (!demo) {                                                // mírné dorovnávání: nikdo neujede do ztracena
+      const lead = mod(o.s - p.s + L / 2, L) - L / 2 + Math.round((o.s - p.s) / L) * L;
+      if (lead > 250) tv *= 0.92; else if (lead < -200) tv *= 1.05;
+    }
+    if (!demo && !o.pitDone && lap === o.pitLap && toPump > -2 && toPump < 90) {
+      tv = Math.max(0, Math.sqrt(Math.max(0, toPump) * 2 * 6));  // brzdí k pumpě
+      if (toPump < 2 && o.v < 1) { o.stop += dt; tv = 0; if (o.stop > 7) o.pitDone = true; }
+    }
+    // přehřívání soupeře: uvaří se → ke krajnici, pára, čeká na vychladnutí
+    if (!demo) {
+      const sp = o.v / CAR.vmax;
+      o.temp += ((0.006 * sp * sp + 0.002) * o.heatK + SEASON.ambient - 0.0075 * sp * Math.max(0, o.temp - 0.3) / 0.4) * dt;
+      o.temp = Math.max(0, o.temp);
+      if (o.temp >= 1 && !o.boil) o.boil = 10 + Math.random() * 12;
+    }
+    if (o.boil > 0) {
+      tv = 0;
+      o.d += (Math.sign(o.laneD) * (ROAD_W / 2 + 1.2) - o.d) * Math.min(1, dt * 1.5);
+      if (o.v < 0.5) o.boil -= dt;
+      if (o.boil <= 0) { o.boil = 0; o.temp = 0.45; o.heatK *= 0.85; }
+    } else {
+      if (o.yieldT > 0) o.yieldT -= dt;
+      const lane = o.yieldT > 0 ? -Math.sign(o.laneD) * Math.abs(o.laneD) : o.laneD;
+      o.d += (lane - o.d) * Math.min(1, dt * 1.5);
+    }
+    // rozhoupání po nárazu: tlumená pružina natočení, ve smyku ztrácí rychlost
+    o.yaw = (o.yaw || 0) + (o.yawV || 0) * dt;
+    o.yawV = (o.yawV || 0) + (-o.yaw * 4 - (o.yawV || 0) * 1.6) * dt;
+    if (o.hitT > 0) o.hitT -= dt;
+    if (Math.abs(o.yaw) > 0.15) { tv *= 0.5; o.d += Math.sin(o.yaw) * o.v * dt * 0.25; }
+    o.d = clamp(o.d, -ROAD_W / 2 - 3, ROAD_W / 2 + 3);
+    o.v += (o.v < tv ? CAR.acc * 0.8 * (1 - o.v / (CAR.vmax * 1.05)) : -20) * dt;
+    o.v = Math.max(0, o.v);
+    const before = o.s - p.s;
+    o.s += o.v * dt;
+    if (state === 'refuel' && before < 0 && o.s - p.s >= 0) passedWhileFueling++;
+    // kolize s hráčem
+    let rel = mod(o.s - p.s + L / 2, L) - L / 2;
+    if (Math.abs(rel) < 4.2 && Math.abs(o.d - p.d) < 1.7) {
+      const impact = Math.abs(p.v - o.v) + Math.abs(o.d - p.d) * 2;
+      if (impact > 1.5 && !(o.hitT > 0)) {
+        const side = o.d > p.d ? 1 : -1;
+        o.yawV = (o.yawV || 0) + (Math.random() < 0.5 ? -1 : 1) * (1.2 + impact * 0.18) + side * 0.8;
+        o.hitT = 0.8; o.d += side * 0.4;
+        p.ry -= side * Math.min(0.2, impact * 0.02); shakeV += 80 + impact * 10;
+        soundCrash(impact);
+        if (impact > 6 && Math.random() < 0.6) startChase('BOURACKA');
+      }
+      if (rel > 0) { p.v = Math.min(p.v, o.v * 0.8); p.s -= 4.2 - rel; }
+      else { o.v *= 0.8; }
+      shakeV += 60;
+    }
+  }
+
+  // hupy → svislé zrychlení → pružina pohledu
+  const yA = trackAt(p.s - 3).y, yB = tr.y, yC = trackAt(p.s + 3).y;
+  const vAcc = (yA - 2 * yB + yC) / 9 * p.v * p.v;
+  shakeV += (-90 * shake - 9 * shakeV + vAcc * 1.6) * dt;
+  if (p.off && p.v > 3) shakeV += (Math.random() - 0.5) * p.v * 6;
+  if (p.running && p.v < 1 && !demo) shakeV += (Math.random() - 0.5) * 6;   // volnoběh se třese
+  shake = clamp(shake + shakeV * dt, -5, 5);
+
+  // náklon podle sklonu silnice (horizont jede nahoru/dolů)
+  const slope = (trackAt(p.s + 8).y - trackAt(p.s - 8).y) / 16;
+  pitch += (slope - pitch) * Math.min(1, dt * 5);
+
+  tread += p.v * dt * 2.2;
+  cloudDrift += dt * 3;
+  updateSteam(dt);
+  updatePolice(dt);
+  updateWeather(dt);
+  // dolití vody z kanystru: zastav a drž V (kanystr na 2 dolití, na pumpě se doplní)
+  if (state === 'race' && keys.KeyV && p.v < 0.5 && kanystr > 0 && cockpit.waterTemp > 0.45) {
+    pourT += dt; cockpit.waterTemp = Math.max(0.45, cockpit.waterTemp - dt * 0.1);
+    if (pourT > 4) { kanystr--; pourT = 0; }
+  }
+  if (state === 'fine') {
+    const was = fineT; fineT += dt; p.v = Math.max(0, p.v - 12 * dt);
+    if (was < 0.9 && fineT >= 0.9) soundWhistle();                                    // příslušník píská
+    if (was < FINE_SCENE + 2 && fineT >= FINE_SCENE + 2) blip({ noise: true, filter: 'lowpass', fFreq: 400, vol: 0.8, dur: 0.12, duck: true });   // razítko
+    if (fineT > FINE_SCENE + 6) { setState('race'); police.state = 'gone'; police.yaw = 0; }
+  }
+  if (state === 'race' || state === 'refuel' || state === 'fine') raceTime += dt;
+  if (state === 'race' && p.s >= LAPS * L) {
+    finished = raceTime; finishPos = 1 + opps.filter(o => o.s > p.s).length; setState('finish');
+  }
+  if (state === 'race' && !p.running && p.v < 0.3 && cockpit.fuel <= 0 && !nearPump) {
+    overReason = 'DOSLO PALIVO'; setState('over');
+  }
+  if (demo && p.s > L * 50) resetRace();
+}
+
+// pára z kapoty při přehřátí
+const steam = [];
+function updateSteam(dt) {
+  const t = cockpit.waterTemp;
+  if (!demo && t > 0.8) {
+    const n = (t - 0.8) * 160 * dt + (t > 0.97 ? 6 * dt * 10 : 0);
+    for (let k = 0; k < n || Math.random() < n - k; k++) {
+      steam.push({ x: 70 + Math.random() * 180, y: 116 + Math.random() * 6, r: 4 + Math.random() * (t > 0.95 ? 10 : 6), life: 0 });
+      if (k > 20) break;
+    }
+  }
+  for (const pf of steam) { pf.life += dt; pf.y -= dt * (18 + player.v * 0.6); pf.x += (pf.x - 160) * dt * 0.4; pf.r += dt * 9; }
+  while (steam.length && (steam[0].life > 1.8 || steam.length > 140)) steam.shift();
+}
+
+// ---------------------------------------------------------------------------
+// Vykreslení
+// ---------------------------------------------------------------------------
+function drawSky() {
+  const ramp = [BLUE, SKY, HAZE];
+  const top = hor - 130;
+  for (let y = 0; y < H; y++) {
+    const t = clamp((y - top) / 130, 0, 0.999) * 2;
+    const ci = Math.floor(t);
+    hspan(y, 0, W - 1, ramp[ci], ramp[ci + 1], Math.floor((t - ci) * 16));
+  }
+}
+
+// vrstva: výšková mapa → sloupce; kh = vodorovná paralaxa, kv = svislá paralaxa
+function drawLayer(hm, kh, kv, a, b, l, capColor, capH) {
+  const off = cam.unwrapped * FX * kh;
+  const base = HOR0 + (hor - HOR0) * kv;
+  for (let x = 0; x < W; x++) {
+    const u = mod(Math.floor(x + off), LW);
+    const top = Math.round(base - hm[u]);
+    const br = 0;
+    for (let y = Math.max(0, top); y < H; y++) {
+      const i = y * W + x;
+      if (capColor !== undefined && y < top + capH && hm[u] > 30) { buf[i] = capColor; continue; }
+      buf[i] = BAYER[((y & 3) << 2) | (x & 3)] < l ? b : a;
+    }
+  }
+}
+
+function drawCity(kh, kv) {
+  const off = cam.unwrapped * FX * kh;
+  const base = HOR0 + (hor - HOR0) * kv;
+  for (let x = 0; x < W; x++) {
+    const u = mod(Math.floor(x + off), LW);
+    const b = u >> 4, top = Math.round(base - 8 - ((b * 2654435761) >>> 0) % 34);
+    for (let y = Math.max(0, top); y < H; y++) {
+      const ry = Math.round(base - y), win = (u & 3) === 1 && (ry & 3) === 2 && (((u * 73856093) ^ (ry * 19349663)) >>> 0) % 100 < 28;
+      buf[y * W + x] = (u & 15) === 0 ? BLACK : win ? YELLOW : NAVY;
+    }
+  }
+}
+
+function drawStars() {
+  const off = cam.unwrapped * FX * 0.35;
+  for (let k = 0; k < 140; k++) {
+    const u = (k * 7919) % LW, y = Math.round(hor - 30 - (k * 104729 % 60));
+    const x = mod(Math.round(u - off), LW);
+    if (x < W && y >= 0) buf[y * W + x] = k % 3 ? GREY : WHITE;
+  }
+}
+
+// kopce s mozaikou polí (zelená, řepka, oranice) a mezemi
+function drawFieldHills(hm, kh, kv) {
+  const off = cam.unwrapped * FX * kh, base = HOR0 + (hor - HOR0) * kv;
+  const COLS = ENV.night ? [GREEN, DGREEN, LGREEN, BROWN, GREEN, DGREEN] : [GREEN, LGREEN, YELLOW, BROWN, GREEN, LGREEN];
+  for (let x = 0; x < W; x++) {
+    const u = mod(Math.floor(x + off), LW), top = Math.round(base - hm[u]);
+    for (let y = Math.max(0, top); y < H; y++) {
+      const ry = Math.max(0, Math.round(base - y));
+      const band = Math.floor(ry / 3), patch = Math.floor((u + ry * 2.3) / 26);
+      const hsh = ((patch * 73856093) ^ (band * 19349663)) >>> 0;
+      let c = COLS[hsh % COLS.length];
+      if (ry % 3 === 0 && hsh % 3 === 0) c = DGREEN;
+      buf[y * W + x] = BAYER[((y & 3) << 2) | (x & 3)] < 5 ? HAZE : c;
+    }
+  }
+}
+
+function drawImgLayer(img, kh, kv) {
+  const off = cam.unwrapped * FX * kh, base = Math.round(HOR0 + (hor - HOR0) * kv);
+  for (let r = 0; r < NEAR_H; r++) {
+    const y = base - NEAR_H + r;
+    if (y < 0 || y >= H) continue;
+    for (let x = 0; x < W; x++) {
+      const c = img[r * LW + mod(Math.floor(x + off), LW)];
+      if (c !== 255) buf[y * W + x] = c;
+    }
+  }
+}
+
+function drawClouds() {
+  const off = cam.unwrapped * FX * 0.35 + cloudDrift;
+  const base = Math.round(HOR0 - 62 + (hor - HOR0) * 0.3);
+  for (let r = 0; r < 26; r++) {
+    const y = base + r;
+    if (y < 0 || y >= H) continue;
+    for (let x = 0; x < W; x++) {
+      const c = CLOUDS[r * LW + mod(Math.floor(x + off), LW)];
+      if (c === 2) buf[y * W + x] = WHITE;
+      else if (c === 1 && BAYER[((y & 3) << 2) | (x & 3)] < 8) buf[y * W + x] = WHITE;
+    }
+  }
+}
+
+function drawGround() {
+  const y0 = Math.max(0, Math.round(hor));
+  for (let y = y0; y < H; y++) {
+    const d = y - hor;
+    const l = d < 10 ? Math.floor(14 - d * 1.4) : 0;
+    hspan(y, 0, W - 1, GREEN, HAZE, l);
+  }
+}
+
+// venkovská okresní silnice: pole, travnatá krajnice, štěrková hrana, asfalt, středová čára
+function drawRuralSegment(pa, pb, i, j, fog) {
+  const hw = ROAD_W / 2, stripe = (j >> 2) & 1;
+  const field = (o1, o2, t) => {
+    if (fog) { quad(pa, pb, o1, o2, [GREEN, ENV.night ? GREEN : YELLOW, BROWN, LGREEN, DGREEN][t], HAZE, fog); return; }
+    if (t === 0) quad(pa, pb, o1, o2, GREEN, LGREEN, (j & 1) ? 7 : 2);          // obilí
+    else if (t === 1) quad(pa, pb, o1, o2, ENV.night ? GREEN : YELLOW, LGREEN, 3); // řepka
+    else if (t === 2) quad(pa, pb, o1, o2, BROWN, ASPH_D, (j & 1) ? 8 : 0);     // oranice
+    else if (t === 3) quad(pa, pb, o1, o2, LGREEN, GREEN, 5);                    // louka
+    else quad(pa, pb, o1, o2, DGREEN, BROWN, (j & 1) ? 5 : 2);                  // lesní půda
+  };
+  field(-hw - GRASS_W, -hw - 4, FIELD_L[i]);
+  field(hw + 4, hw + GRASS_W, FIELD_R[i]);
+  const sec = SECTION ? SECTION[i] : 0;
+  if (sec === 3) {                                                            // potok v údolí
+    quad(pa, pb, -hw - 11, -hw - 6, BLUE, fog ? HAZE : SKY, fog ? fog : ((j >> 1) & 1 ? 6 : 3));
+    quad(pa, pb, -hw - 6.6, -hw - 6, BROWN, BROWN, 0);
+  }
+  quad(pa, pb, -hw - 4, hw + 4, sec === 2 ? DGREEN : GREEN, fog ? HAZE : (sec === 2 ? GREEN : LGREEN), fog ? fog : (stripe ? 4 : 0));
+  quad(pa, pb, -hw - 0.5, hw + 0.5, GREY, ASPH, fog ? 16 : 8);
+  quad(pa, pb, -hw, hw, ASPH, fog ? HAZE : ASPH_D, fog ? fog : (stripe ? 4 : 0));
+  if (!fog && (j & 7) < 3) quad(pa, pb, -0.1, 0.1, WHITE, WHITE, 0);
+  if (Math.abs(mod(i - PUMP_I + N / 2, N) - N / 2) < 9) quad(pa, pb, hw, hw + 12, ASPH, GREY, fog ? 16 : 3);
+  if (i === 0 || i === 1) quad(pa, pb, -hw, hw, BLACK, WHITE, 8);
+  if (Math.abs(i - RAIL_I) <= 1) {                                            // železniční přejezd
+    quad(pa, pb, -hw - 3, hw + 3, ASPH_D, BROWN, 6);
+    if (i === RAIL_I) { quad(pa, pb, -hw - 3, hw + 3, GREY, GREY, 0); }
+  }
+}
+
+// oblak páry nad uvařenou škodovkou (velikost podle vzdálenosti, animovaný)
+function drawWorldSteam(r, o) {
+  const now = performance.now() / 1000, w = 24 * r.sx;
+  for (let k = 0; k < 10; k++) {
+    const ph = (now * 0.6 + k / 10 + o.col * 0.13) % 1;
+    const px = r.left + w * (0.3 + 0.4 * ((k * 37) % 10) / 10) + Math.sin(now * 2 + k) * w * 0.1;
+    const py = r.top + 8 * r.sy - ph * w * 2.4;
+    const rr = w * (0.25 + ph * 0.6), l = Math.round(14 - ph * 11);
+    for (let y = Math.floor(-rr); y <= rr; y++) for (let x = Math.floor(-rr); x <= rr; x++) {
+      if (x * x + y * y > rr * rr) continue;
+      const xx = Math.round(px + x), yy = Math.round(py + y);
+      if (xx < 0 || xx >= W || yy < 0 || yy >= H) continue;
+      if (BAYER[((yy & 3) << 2) | (xx & 3)] < l) buf[yy * W + xx] = (x + y < 0) ? WHITE : HAZE;
+    }
+  }
+}
+
+// jedna stěna auta: obdélník O + a·U + b·V, pro každý pixel průsečík paprsku s rovinou
+function drawFace(O, U, V, spr, mirror, col, fog) {
+  const pts = [O, add(O, U), add(add(O, U), V), add(O, V)];
+  if (pts.some(q => q[2] < NEAR)) return null;
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (const q of pts) {
+    const sx = CX + q[0] * FX / q[2], sy = hor - q[1] * FY / q[2];
+    x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
+  }
+  const n = cross(U, V), nO = dot(n, O), uu = dot(U, U), vv = dot(V, V);
+  const X0 = Math.max(0, Math.floor(x0)), X1 = Math.min(W - 1, Math.ceil(x1)), Y0 = Math.max(0, Math.floor(y0)), Y1 = Math.min(H - 1, Math.ceil(y1));
+  for (let y = Y0; y <= Y1; y++) {
+    const dy = -(y + 0.5 - hor) / FY, br = (y & 3) << 2;
+    for (let x = X0; x <= X1; x++) {
+      const dx = (x + 0.5 - CX) / FX, nd = n[0] * dx + n[1] * dy + n[2];
+      if (Math.abs(nd) < 1e-9) continue;
+      const t = nO / nd, px = t * dx - O[0], py = t * dy - O[1], pz = t - O[2];
+      const a = (px * U[0] + py * U[1] + pz * U[2]) / uu, b = (px * V[0] + py * V[1] + pz * V[2]) / vv;
+      if (a < 0 || a >= 1 || b < 0 || b >= 1) continue;
+      let u = Math.floor(a * spr.w); if (mirror) u = spr.w - 1 - u;
+      let c = spr.d[Math.floor(b * spr.h) * spr.w + u];
+      if (c === 255) continue;
+      if (c === spr.key) c = col;
+      if (fog && BAYER[br | (x & 3)] < fog) c = HAZE;
+      buf[y * W + x] = c;
+    }
+  }
+  return [x0, y0, x1, y1];
+}
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+// Škoda 120 soupeře: krabice 4,16 × 1,61 × 1,4 m natočená podle trati + smyku (yaw)
+// výřez textury (pro jednotlivé stěny karoserie a kabiny)
+function crop(spr, x0, y0, x1, y1) {
+  const w = x1 - x0 + 1, h = y1 - y0 + 1, d = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) d[y * w + x] = spr.d[(y0 + y) * spr.w + x0 + x];
+  return { w, h, d, key: spr.key, wpp: 1 };
+}
+function solid(c) { return { w: 1, h: 1, d: new Uint8Array([c]), key: -1, wpp: 1 }; }
+// horní plocha karoserie (pohled na motorové víko zezadu): lak, žaluzie, odznak vpředu
+function makeTop(body, vb) {
+  const w = 24, h = 60, d = new Uint8Array(w * h).fill(body);
+  for (let y = 3; y < 13; y++) for (let x = 5; x < 19; x++) d[y * w + x] = y % 2 ? 0 : 10;
+  for (let y = 46; y < 60; y++) for (let x = 2; x < 22; x++) if (vb) d[y * w + x] = 26;
+  d[56 * w + 12] = 10;
+  return { w, h, d, key: vb ? -1 : ORANGE, wpp: 1 };
+}
+let CAR_TEX = null;
+function carTex(vb) {
+  if (!CAR_TEX) {
+    const mk = (rear, front, sideR, sideL, o, body) => ({
+      // o = posun řádků (VB má nahoře 3 řádky majáčku); boky: kabina sl. 14–47 (vlevo zrcadlově)
+      rearBody: crop(rear, 0, o + 6, 23, rear.h - 1), rearWin: crop(rear, 3, o, 20, o + 5),
+      frontBody: crop(front, 0, o + 6, 23, front.h - 1), frontWin: crop(front, 3, o, 20, o + 5),
+      sideBodyR: crop(sideR, 0, o + 4, 59, sideR.h - 1), sideCabR: crop(sideR, 14, o, 47, o + 3),
+      sideBodyL: sideL ? crop(sideL, 0, o + 4, 59, sideL.h - 1) : null, sideCabL: sideL ? crop(sideL, 12, o, 45, o + 3) : null,
+      top: makeTop(body, !!sideL), roof: solid(body),
+    });
+    CAR_TEX = { std: mk(SPR_SEDAN, SPR_FRONT, SPR_SIDE, null, 0, ORANGE), vb: mk(SPR_VB_REAR, SPR_VB_FRONT, SPR_VB_SIDE_R, SPR_VB_SIDE_L, 3, 25) };
+  }
+  return vb ? CAR_TEX.vb : CAR_TEX.std;
+}
+
+// Škoda 120 soupeře: spodní krabice (karoserie do výšky pasu) + kabina posunutá dopředu (+ majáček VB)
+function drawCarBox(o, fog) {
+  const t = trackAt(o.s), hc = t.h + (o.yaw || 0);
+  const fx = Math.sin(hc), fz = Math.cos(hc), rx = Math.cos(hc), rz = -Math.sin(hc);
+  const wx = t.x + Math.cos(t.h) * o.d, wz = t.z - Math.sin(t.h) * o.d;
+  const HL = 2.08, HW = 0.805, HB = 1.0, HT = 1.4, T = carTex(o.vb);
+  const C = (a, b, yy) => toCam(wx + fx * a + rx * b, t.y + yy, wz + fz * a + rz * b);
+  const nc = (nx, nz) => [nx * cam.cos - nz * cam.sin, 0, nx * cam.sin + nz * cam.cos];
+  const ca0 = -HL + 14 / 60 * 2 * HL, ca1 = -HL + 48 / 60 * 2 * HL, cw = 0.6;
+  const parts = [
+    { a0: -HL, a1: HL, b0: -HW, b1: HW, y0: 0, y1: HB, rear: T.rearBody, front: T.frontBody, right: T.sideBodyR, left: T.sideBodyL, top: T.top },
+    { a0: ca0, a1: ca1, b0: -cw, b1: cw, y0: HB, y1: HT, rear: T.rearWin, front: T.frontWin, right: T.sideCabR, left: T.sideCabL, top: T.roof },
+  ];
+  if (o.vb) { const bc = solid(27); parts.push({ a0: -0.05, a1: 0.25, b0: -0.13, b1: 0.13, y0: HT, y1: HT + 0.2, rear: bc, front: bc, right: bc, left: bc, top: bc }); }
+  const faces = [];
+  for (const q of parts) {
+    const { a0, a1, b0, b1, y0, y1 } = q;
+    faces.push({ O: C(a0, b0, y1), A: C(a0, b1, y1), B: C(a0, b0, y0), spr: q.rear, m: false, n: nc(-fx, -fz) });
+    faces.push({ O: C(a1, b1, y1), A: C(a1, b0, y1), B: C(a1, b1, y0), spr: q.front, m: false, n: nc(fx, fz) });
+    faces.push({ O: C(a0, b1, y1), A: C(a1, b1, y1), B: C(a0, b1, y0), spr: q.right, m: false, n: nc(rx, rz) });
+    faces.push({ O: C(a1, b0, y1), A: C(a0, b0, y1), B: C(a1, b0, y0), spr: q.left || q.right, m: !q.left, n: nc(-rx, -rz) });
+    faces.push({ O: C(a0, b0, y1), A: C(a0, b1, y1), B: C(a1, b0, y1), spr: q.top, m: false, n: [0, 1, 0] });
+  }
+  let bb = null;
+  const vis = faces.map(f => ({ ...f, U: sub(f.A, f.O), V: sub(f.B, f.O) }))
+    .map(f => ({ ...f, c: add(f.O, [(f.U[0] + f.V[0]) / 2, (f.U[1] + f.V[1]) / 2, (f.U[2] + f.V[2]) / 2]) }))
+    .filter(f => dot(f.n, f.c) < 0).sort((a, b) => dot(b.c, b.c) - dot(a.c, a.c));
+  for (const f of vis) {
+    const r = drawFace(f.O, f.U, f.V, f.spr, f.m, o.col, fog);
+    if (r) bb = bb ? [Math.min(bb[0], r[0]), Math.min(bb[1], r[1]), Math.max(bb[2], r[2]), Math.max(bb[3], r[3])] : r;
+  }
+  return bb && { left: bb[0], top: bb[1], sx: (bb[2] - bb[0]) / 24, sy: (bb[3] - bb[1]) / 18 };
+}
+
+// záblesk modrého majáčku (dither kolem střechy)
+function drawBeaconGlow(r) {
+  if (Math.floor(performance.now() / 180) % 2) return;
+  const cx = r.left + r.sx * 12, cy = r.top + r.sy, rr = Math.max(2, r.sx * 6);
+  for (let y = -rr; y <= rr; y++) for (let x = -rr; x <= rr; x++) {
+    const d2 = x * x + y * y; if (d2 > rr * rr) continue;
+    const xx = Math.round(cx + x), yy = Math.round(cy + y);
+    if (xx < 0 || xx >= W || yy < 0 || yy >= H) continue;
+    if (BAYER[((yy & 3) << 2) | (xx & 3)] < 12 * (1 - Math.sqrt(d2) / rr)) buf[yy * W + xx] = 28;
+  }
+}
+
+function drawWorld() {
+  const p = player;
+  const i0 = Math.floor(mod(p.s, L) / DS);
+  // soupeři zařazení k segmentům (kvůli pořadí vykreslování)
+  const carsAt = new Map();
+  for (const o of police.state !== 'gone' ? [...opps, police] : opps) {
+    const rel = mod(o.s - p.s, L);
+    if (rel > DRAW * DS) continue;
+    const j = i0 + Math.floor(rel / DS + mod(p.s, L) / DS - i0);
+    if (!carsAt.has(j)) carsAt.set(j, []);
+    carsAt.get(j).push(o);
+  }
+
+  let pb = prep(i0 + DRAW + 1), lastPole = null;
+  for (let j = i0 + DRAW; j >= i0 - 1; j--) {
+    const pa = prep(j);
+    const i = pa.i;
+    if (pa.z >= NEAR || pb.z >= NEAR) {
+      const dist = pa.z;
+      const fog = dist > 200 ? Math.min(16, Math.floor((dist - 200) / 300 * 16)) : 0;
+      const stripe = (j >> 2) & 1;
+      const hw = ROAD_W / 2;
+      if (RURAL) {
+        drawRuralSegment(pa, pb, i, j, fog);
+      } else {
+      // tráva (pruhy kopírují terén)
+      if (fog) quad(pa, pb, -hw - GRASS_W, hw + GRASS_W, GREEN, HAZE, fog);
+      else quad(pa, pb, -hw - GRASS_W, hw + GRASS_W, GREEN, LGREEN, stripe ? 6 : 0);
+      // silnice
+      const startLine = i === 0 || i === 1;
+      if (startLine) quad(pa, pb, -hw, hw, BLACK, WHITE, 8);
+      else quad(pa, pb, -hw, hw, ASPH, fog ? HAZE : ASPH_D, fog ? fog : (stripe ? 5 : 0));
+      // obrubníky
+      const ck = (j >> 1) & 1;
+      const cA = ck ? RED : WHITE;
+      quad(pa, pb, -hw - CURB_W, -hw, cA, HAZE, fog);
+      quad(pa, pb, hw, hw + CURB_W, cA, HAZE, fog);
+      // přerušovaná středová čára
+      if (!fog && (j & 7) < 3 && !startLine) quad(pa, pb, -0.15, 0.15, WHITE, WHITE, 0);
+      }
+      // sprity u trati
+      for (const dcr of DECO[i]) {
+        const r = drawSprite(dcr.spr, pa.x + pa.rx * dcr.off, pa.y, pa.z + pa.rz * dcr.off, fog);
+        if (dcr.pole && r) {                      // dráty k předchozímu (vzdálenějšímu) sloupu
+          const a = [r.left + 1.5 * r.sx, r.top + 0.5 * r.sy], b = [r.left + 7.5 * r.sx, r.top + 0.5 * r.sy];
+          if (lastPole) { line(lastPole[0][0], lastPole[0][1], a[0], a[1], ASPH_D); line(lastPole[1][0], lastPole[1][1], b[0], b[1], ASPH_D); }
+          lastPole = [a, b];
+        }
+      }
+      const cs = carsAt.get(j);
+      if (cs) for (const o of cs) {
+        let r;
+        if (CAR_ID === 'skoda') r = drawCarBox(o, fog);
+        else {
+          const t = trackAt(o.s);
+          const c = toCam(t.x + Math.cos(t.h) * o.d, t.y, t.z - Math.sin(t.h) * o.d);
+          r = drawSprite(SPR_CAR, c[0], c[1], c[2], fog, o.col);
+        }
+        if (r && o.boil > 0) drawWorldSteam(r, o);
+        if (r && o.vb && (police.state === 'chase' || police.state === 'stopping')) drawBeaconGlow(r);
+      }
+    }
+    pb = pa;
+  }
+}
+
+function drawCockpitF1(oy) {
+  const p = player;
+  const P = arr => arr.map((v, k) => k & 1 ? v + oy : v);
+  // pneumatiky
+  for (const tx of [4, 272]) {
+    for (let y = 0; y < 56; y++) {
+      const inset = y < 2 || y > 53 ? 2 : 0;
+      const tr = ((y + Math.floor(tread)) % 5) === 0;
+      hspan(y + 112 + oy, tx + inset, tx + 43 - inset, tr ? ASPH_D : BLACK, BLACK, 0);
+    }
+    rect(tx + (tx < 100 ? 40 : 0), 114 + oy, 3, 52, ASPH_D, GREY, 4);
+  }
+  // závěsy
+  bar(46, 128 + oy, 128, 142 + oy, 3, BLACK);
+  bar(46, 150 + oy, 124, 152 + oy, 3, BLACK);
+  bar(274, 128 + oy, 192, 142 + oy, 3, BLACK);
+  bar(274, 150 + oy, 196, 152 + oy, 3, BLACK);
+  // přední křídlo a nos
+  rect(110, 118 + oy, 100, 4, BLACK);
+  rect(108, 113 + oy, 3, 10, RED);
+  rect(209, 113 + oy, 3, 10, RED);
+  fillPoly(P([150, 116, 170, 116, 194, 150, 126, 150]), RED);
+  fillPoly(P([160, 116, 170, 116, 194, 150, 160, 150]), RED, BLACK, 5);
+  fillPoly(P([158.5, 116, 161.5, 116, 163, 150, 157, 150]), WHITE);
+  // karoserie
+  fillPoly(P([0, 200, 0, 178, 96, 156, 124, 146, 196, 146, 224, 156, 320, 178, 320, 200]), RED);
+  fillPoly(P([0, 200, 0, 190, 320, 190, 320, 200]), RED, BLACK, 7);
+  bar(0, 179 + oy, 96, 157 + oy, 1, YELLOW);
+  bar(224, 157 + oy, 320, 179 + oy, 1, YELLOW);
+  // zrcátka
+  for (const mx of [40, 252]) {
+    rect(mx + 12, 162 + oy, 3, 8, BLACK);
+    rect(mx, 150 + oy, 28, 13, BLACK);
+    rect(mx + 2, 152 + oy, 24, 4, SKY, HAZE, 8);
+    rect(mx + 2, 156 + oy, 24, 5, ASPH, GREY, 3);
+    // soupeř těsně za hráčem v zrcátku
+    for (const o of opps) {
+      const rel = mod(p.s - o.s, L);
+      if (rel < 60 && ((mx < 160) === (o.d < p.d))) {
+        const sz = rel < 20 ? 3 : 2;
+        rect(mx + 12 + Math.round((o.d - p.d) * 1.5), 158 + oy - sz + 2, sz * 2, sz, o.col);
+      }
+    }
+  }
+  // přístrojový kryt
+  fillPoly(P([116, 146, 204, 146, 214, 176, 106, 176]), BLACK);
+  const leds = 16, lit = Math.round(p.rpm * leds);
+  for (let i = 0; i < leds; i++) {
+    const c = i < 10 ? LGREEN : i < 13 ? YELLOW : RED;
+    rect(129 + i * 4, 149 + oy, 3, 3, i < lit ? c : ASPH_D);
+  }
+  const kmh = String(Math.round(player.v * 3.6)).padStart(3, ' ');
+  text(kmh, 119, 156 + oy, LGREEN, 2, null);
+  text('KM/H', 121, 168 + oy, GREY, 1, null);
+  text(String(p.gear), 191, 156 + oy, YELLOW, 2, null);
+  text('G', 193, 168 + oy, GREY, 1, null);
+  // kokpit
+  fillPoly(P([100, 200, 106, 176, 214, 176, 220, 200]), ASPH_D);
+  // volant (rotace po pixelech)
+  const rot = p.steerVis * CAR.wheelTurn, cs = Math.cos(rot), sn = Math.sin(rot);
+  const wx = 160, wy = 194 + oy, R = 30, r = 24;
+  for (let y = wy - R; y <= Math.min(H - 1, wy + R); y++) {
+    if (y < 0) continue;
+    for (let x = wx - R; x <= wx + R; x++) {
+      const dx = x - wx + 0.5, dy = y - wy + 0.5;
+      const d = Math.hypot(dx, dy);
+      if (d > R) continue;
+      const ux = dx * cs + dy * sn, uy = -dx * sn + dy * cs;
+      let c = -1;
+      if (d >= r) c = uy < -R + 5 && Math.abs(ux) < 3 ? YELLOW : (uy < -18 ? ASPH : BLACK);
+      else if (Math.abs(uy) < 2.5 || (uy > 0 && Math.abs(ux) < 2.5)) c = GREY;
+      else if (d < 8) c = ASPH_D;
+      if (c >= 0) buf[y * W + x] = c;
+    }
+  }
+  // rukavice na volantu
+  for (const a of [rot, rot + Math.PI]) {
+    const gx = wx + Math.cos(a) * 27, gy = wy + Math.sin(a) * 27;
+    for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) {
+      const yy = Math.round(gy + y), xx = Math.round(gx + x);
+      if (x * x + y * y > 25 || yy < 0 || yy >= H || xx < 0 || xx >= W) continue;
+      buf[yy * W + xx] = x * x + y * y > 14 ? (BAYER[((yy & 3) << 2) | (xx & 3)] < 8 ? GREY : BLACK) : WHITE;
+    }
+  }
+}
+
+// --- Škoda 120: kulatý budík s chromovým rámečkem ---
+// val 0–1 na 270°; o.ticks = hlavní dílky, o.minor = mezidílky, o.zones = [[od, do, barva]], o.odo = počítadlo km
+function gauge(cx, cy, r, val, o = {}) {
+  const ticks = o.ticks || 4, zones = o.zones || [];
+  for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) {
+    const fx = x + 0.5, fy = y + 0.5, d = Math.hypot(fx, fy);
+    if (d > r) continue;
+    const yy = cy + y, xx = cx + x;
+    if (yy < 0 || yy >= H || xx < 0 || xx >= W) continue;
+    let c = BLACK;
+    if (d > r - 2) c = fx + fy < -r * 0.4 ? WHITE : (fx + fy > r * 0.7 ? ASPH : GREY);
+    else if (d > r - 5.5 && d < r - 3.2) {
+      const f = mod(Math.atan2(fy, fx) * 180 / Math.PI - 135, 360) / 270;
+      for (const z of zones) if (f >= z[0] && f <= z[1]) c = z[2];
+    }
+    buf[yy * W + xx] = c;
+  }
+  const put = (x, y, c) => { x = Math.round(x); y = Math.round(y); if (y >= 0 && y < H && x >= 0 && x < W) buf[y * W + x] = c; };
+  const steps = ticks * (o.minor ? 2 : 1);
+  for (let k = 0; k <= steps; k++) {
+    const a = (135 + k / steps * 270) * Math.PI / 180, major = !o.minor || k % 2 === 0;
+    const r0 = major && r >= 14 ? r - 6 : r - 4;
+    for (let t = r0; t <= r - 3.5; t += 0.5) put(cx + Math.cos(a) * t, cy + Math.sin(a) * t, major ? WHITE : GREY);
+  }
+  if (o.odo) {
+    rect(cx - 11, cy + 6, 23, 7, GREY);
+    rect(cx - 10, cy + 7, 21, 5, BLACK);
+    glyphs(o.odo.slice(0, 4), cx - 10, cy + 7, WHITE, 1);
+    rect(cx + 6, cy + 7, 4, 5, WHITE);
+    glyphs(o.odo.slice(4), cx + 6, cy + 7, BLACK, 1);
+  }
+  const a = (135 + clamp(val, 0, 1) * 270) * Math.PI / 180;
+  for (let t = -3; t < r - 3.5; t += 0.5) put(cx + Math.cos(a) * t, cy + Math.sin(a) * t, t < 0 ? GREY : WHITE);
+  disc(cx, cy, 1.6, GREY);
+}
+
+function disc(cx, cy, r, a, b = a, l = 0) {
+  for (let y = Math.ceil(-r); y <= r; y++) {
+    const w = Math.floor(Math.sqrt(r * r - y * y));
+    hspan(Math.round(cy + y), Math.round(cx - w), Math.round(cx + w), a, b, l);
+  }
+}
+
+// zrcátko: obloha, silnice, soupeři za tebou (Škoda 120 zepředu), side 0 = vnitřní, -1 = levé boční
+function drawMirror(x0, y0, w, h, side) {
+  const p = player, hz = y0 + Math.round(h * 0.42);
+  rect(x0, y0, w, hz - y0, SKY, HAZE, 8);
+  rect(x0, hz, w, y0 + h - hz, GREEN, DGREEN, 4);
+  // silnice za autem (v bočním zrcátku vpravo)
+  const vx = side ? x0 + w * 0.8 : x0 + w / 2, bw = side ? w * 0.9 : w * 0.7;
+  fillPoly([vx - 1, hz, vx + 1, hz, Math.min(x0 + w, vx + bw / 2), y0 + h, vx - bw / 2, y0 + h], ASPH);
+  const cars = (police.state === 'chase' ? [...opps, police] : opps).map(o => ({ o, rel: mod(p.s - o.s, L) })).filter(c => c.rel > 2 && c.rel < 90).sort((a, b) => b.rel - a.rel);
+  for (const { o, rel } of cars) {
+    const lat = o.d - p.d;
+    if (side && lat > 1.5) continue;                       // boční zrcátko vidí jen levou stranu
+    const sc = Math.min(side ? 0.9 : 0.7, (side ? 7 : 6) / rel);
+    const cx = side ? vx + (lat + 1) * 30 / rel * 3 : x0 + w / 2 + lat * 60 / rel;
+    const by = hz + (y0 + h - hz) * Math.min(1, 6 / rel) + 1;
+    mirrorSprite(o.vb ? SPR_VB_FRONT : SPR_FRONT, cx, by, sc, x0, y0, x0 + w, y0 + h, o.col);
+  }
+}
+
+function mirrorSprite(spr, cx, by, sc, cx0, cy0, cx1, cy1, col) {
+  const w = spr.w * sc, h = spr.h * sc * 0.9, left = cx - w / 2, top = by - h;
+  for (let y = Math.max(cy0, Math.floor(top)); y < Math.min(cy1, Math.ceil(by)); y++) {
+    const v = clamp(Math.floor((y + 0.5 - top) / h * spr.h), 0, spr.h - 1);
+    for (let x = Math.max(cx0, Math.floor(left)); x < Math.min(cx1, Math.ceil(left + w)); x++) {
+      const u = clamp(Math.floor((x + 0.5 - left) / w * spr.w), 0, spr.w - 1);
+      let c = spr.d[v * spr.w + u];
+      if (c === 255) continue;
+      if (c === spr.key) c = col;
+      buf[y * W + x] = c;
+    }
+  }
+}
+
+function distSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, t = clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0, 1);
+  return Math.hypot(px - ax - dx * t, py - ay - dy * t);
+}
+
+// kontrolka: rámeček 6×5, svítí barvou c (nebo zhasnutá)
+function lamp(x, y, c, on) {
+  rect(x, y, 6, 5, ASPH);
+  rect(x + 1, y + 1, 4, 3, on ? c : ASPH_D);
+  if (on) rect(x + 1, y + 1, 1, 1, WHITE);
+}
+
+// stav kokpitu – připraveno pro pozdější funkce (topení, rádio, světla…)
+const cockpit = { heatTemp: 0.15, heatFan: 0.3, heaterOn: false, radio: 0.42, lights: false, fuel: 0.72, waterTemp: 0.55, battery: 1, odoBase: 48213 };
+resetRace();
+
+function drawCockpitSkoda(oy) {
+  const p = player, now = performance.now();
+  const P = arr => arr.map((v, k) => k & 1 ? v + oy : v);
+  const grain = (x, y, l) => BAYER[((y & 3) << 2) | (x & 3)] < l;
+
+  // kapota v barvě laku
+  fillPoly(P([66, 112, 254, 112, 308, 129, 12, 129]), PAINT);
+  fillPoly(P([66, 112, 254, 112, 260, 115, 60, 115]), PAINT, HAZE, 5);
+  fillPoly(P([20, 124, 300, 124, 308, 129, 12, 129]), PAINT, PAINT_D, 7);
+  bar(118, 113 + oy, 106, 128 + oy, 1, PAINT_D);
+  bar(202, 113 + oy, 214, 128 + oy, 1, PAINT_D);
+  // padající déšť / sníh za sklem
+  for (const f of flakes) {
+    const x = Math.round(f.x), y = Math.round(f.y);
+    if (y < 14 || y > 127) continue;
+    if (snow) { buf[y * W + x] = WHITE; }
+    else { buf[y * W + x] = GREY; if (y > 15) buf[(y - 1) * W + x] = HAZE; if (y > 16) buf[(y - 2) * W + x] = GREY; }
+  }
+  // kapky a vločky na skle
+  for (const d of drops) {
+    const x = Math.round(d.x), y = Math.round(d.y);
+    if (x < 1 || x > W - 2 || y < 14 || y > 126) continue;
+    buf[y * W + x] = d.snow ? WHITE : (ENV.night ? GREY : HAZE);
+    if (d.s > 1) { buf[y * W + x + 1] = d.wash ? WHITE : GREY; buf[(y + 1) * W + x] = d.snow ? HAZE : ASPH; }
+  }
+  // stěrače: ramínko + lišta, kyvadlo kolem čepů u spodní hrany skla
+  const wa = (W_REST - (W_REST - W_MAX) * wiper.ang) * Math.PI / 180;
+  for (const [px, py] of W_PIVOTS) {
+    const ex = px + Math.cos(wa) * W_LEN, ey = py - Math.sin(wa) * W_LEN + oy;
+    const mx = px + Math.cos(wa) * W_LEN * 0.35, my = py - Math.sin(wa) * W_LEN * 0.35 + oy;
+    bar(px, py + oy, ex, ey, 1, ASPH_D);
+    bar(mx, my, ex, ey, 2, BLACK);
+    rect(px - 2, py - 1 + oy, 5, 3, GREY);
+  }
+
+  // pára z přehřátého motoru
+  for (const pf of steam) {
+    const l = Math.max(0, Math.round(12 - pf.life * 7));
+    for (let y = -pf.r; y <= pf.r; y++) for (let x = -pf.r; x <= pf.r; x++) {
+      if (x * x + y * y > pf.r * pf.r) continue;
+      const xx = Math.round(pf.x + x), yy = Math.round(pf.y + y + oy);
+      if (xx < 0 || xx >= W || yy < 0 || yy >= H) continue;
+      if (BAYER[((yy & 3) << 2) | (xx & 3)] < l) buf[yy * W + xx] = (x + y < 0) ? WHITE : HAZE;
+    }
+  }
+  // palubní deska: měkčený černý plast, horní plocha s mřížkami odmlžování
+  fillPoly(P([0, 200, 0, 130, 24, 126, 296, 126, 320, 130, 320, 200]), BLACK, ASPH_D, 3);
+  fillPoly(P([0, 134, 0, 130, 24, 126, 296, 126, 320, 130, 320, 134]), ASPH_D, ASPH, 2);
+  for (let x = 30; x < 290; x += 5) if (x < 90 || x > 230) rect(x, 129 + oy, 3, 1, BLACK);
+  // A-sloupky
+  fillPoly(P([0, -10, 10, -10, 38, 131, 20, 131, 0, 131]), ASPH_D, BLACK, 6);
+  fillPoly(P([310, -10, 320, -10, 320, 131, 300, 131, 282, 131]), ASPH_D, BLACK, 6);
+
+  // stříška a přístrojový panel (lichoběžník, chromový lem, šroubky v rozích)
+  fillPoly(P([56, 130, 264, 130, 260, 137, 60, 137]), ASPH_D, ASPH, 3);
+  fillPoly(P([62, 135, 258, 135, 251, 182, 69, 182]), GREY, WHITE, 6);
+  fillPoly(P([64, 137, 256, 137, 249, 180, 71, 180]), BLACK, ASPH_D, 5);
+  for (const [sx, sy] of [[67, 139], [252, 139], [73, 177], [246, 177]]) rect(sx, sy + oy, 1, 1, GREY);
+  const kmh = p.v * 3.6;
+  const odo = String((cockpit.odoBase + Math.floor(p.s / 1000)) % 10000).padStart(4, '0') + Math.floor(p.s / 100) % 10;
+  gauge(85, 157 + oy, 14, cockpit.waterTemp, { ticks: 4, zones: [[0.3, 0.7, LGREEN], [0.85, 1, RED]] });
+  gauge(134, 157 + oy, 21, kmh / 180, { ticks: 9, minor: true, odo });
+  gauge(186, 157 + oy, 21, p.rpm * 0.8, { ticks: 8, minor: true, zones: [[0.66, 1, RED]] });
+  gauge(235, 157 + oy, 14, cockpit.fuel, { ticks: 2, zones: [[0, 0.12, RED]] });
+  text('°C', 81, 173 + oy, GREY, 1, null); text('PAL', 230, 173 + oy, GREY, 1, null);
+  // kontrolky: blinkry, olej, dobíjení, dálková, sytič
+  const blink = Math.floor(now / 350) % 2 === 0;
+  lamp(140, 139 + oy, LGREEN, blink && p.blink < 0);
+  lamp(157, 139 + oy, RED, !p.running);                                  // olej/dobíjení
+  lamp(174, 139 + oy, LGREEN, blink && p.blink > 0);
+  lamp(117, 174 + oy, ORANGE, cockpit.fuel < 0.12);                      // rezerva
+  lamp(137, 174 + oy, RED, p.handbrake);                                 // ruční brzda
+  lamp(157, 174 + oy, YELLOW, p.choke);                                  // sytič
+  lamp(177, 174 + oy, RED, cockpit.waterTemp > 0.85 && (blink || cockpit.waterTemp > 0.95)); // teplota
+  lamp(197, 174 + oy, BLUE, cockpit.lights);                             // světla
+
+  // kulatý výdech topení vlevo, vypínač světel a zapalování
+  disc(40, 156 + oy, 12, ASPH, GREY, 4);
+  disc(40, 156 + oy, 10, BLACK);
+  for (let k = -8; k <= 8; k += 2) rect(32, 156 + oy + k, 17, 1, ASPH_D);
+  disc(42, 186 + oy, 6, ASPH, ASPH_D, 4); disc(42, 186 + oy, 3, GREY, WHITE, 4); rect(41, 185 + oy, 3, 1, BLACK);
+  disc(62, 192 + oy, 4, GREY, WHITE, 6); rect(61, 190 + oy, 2, 5, BLACK);
+
+  // středová konzole: chromový rámeček, ventilátor, výstražná světla, posuvníky topení, popelník
+  rect(264, 134 + oy, 46, 50, GREY, WHITE, 6);
+  rect(266, 136 + oy, 42, 46, BLACK, ASPH_D, 5);
+  disc(274, 143 + oy, 4, ASPH, BLACK, 4); rect(273, 142 + oy, 3, 1, WHITE);
+  disc(300, 143 + oy, 4, ASPH, BLACK, 4); rect(299, 142 + oy, 3, 2, RED);
+  disc(287, 143 + oy, 2, GREY, WHITE, 6);
+  for (const [sx, v] of [[272, cockpit.heatTemp], [280, cockpit.heatFan]]) {
+    rect(sx, 151 + oy, 2, 2, BLUE); rect(sx, 175 + oy, 2, 2, RED);
+    rect(sx, 154 + oy, 2, 20, BLACK);
+    rect(sx - 2, Math.round(154 + (1 - v) * 17) + oy, 6, 3, WHITE);
+  }
+  rect(288, 152 + oy, 17, 12, ASPH_D); rect(288, 152 + oy, 17, 2, GREY); rect(294, 158 + oy, 5, 1, BLACK);
+  for (let k = 0; k < 3; k++) { rect(288 + k * 6, 168 + oy, 5, 7, ASPH); rect(289 + k * 6, 169 + oy, 3, 3, ASPH_D); }
+  // rádio pod konzolí (stupnice a ručka ladění)
+  rect(262, 186 + oy, 54, 14, ASPH_D, ASPH, 3);
+  rect(265, 188 + oy, 34, 7, BLACK);
+  for (let x = 267; x < 298; x += 3) rect(x, 191 + oy, 1, 2, ORANGE);
+  rect(267 + Math.round(cockpit.radio * 30), 189 + oy, 1, 5, WHITE);
+  disc(305, 192 + oy, 3, GREY, BLACK, 4); disc(312, 192 + oy, 3, GREY, BLACK, 4);
+  // odkládací schránka se zámkem a žebrováním
+  rect(312, 134 + oy, 8, 40, BLACK, ASPH_D, 4);
+  rect(312, 134 + oy, 8, 1, ASPH);
+  for (let y = 152; y < 172; y += 2) rect(313, y + oy, 7, 1, ASPH_D);
+
+  // páčky pod volantem s koncovkami se symboly
+  bar(140, 186 + oy, 84, 184 + oy, 3, BLACK);
+  rect(78, 181 + oy, 12, 6, ASPH_D); rect(79, 183 + oy, 2, 2, WHITE); rect(83, 183 + oy, 2, 2, WHITE); rect(87, 183 + oy, 1, 2, WHITE);
+  bar(180, 186 + oy, 236, 184 + oy, 3, BLACK);
+  rect(230, 181 + oy, 12, 6, ASPH_D); rect(232, 183 + oy, 3, 2, WHITE); rect(237, 183 + oy, 3, 2, WHITE);
+
+  // dlouhá tenká řadicí páka s kulatou hlavicí (schéma řazení na hlavici)
+  bar(252, 200 + oy, 246, 194 + oy, 2, BLACK);
+  disc(244, 191 + oy, 6, ASPH_D, BLACK, 4);
+  rect(241, 188 + oy, 1, 3, GREY); rect(244, 188 + oy, 1, 3, GREY); rect(247, 188 + oy, 1, 3, GREY); rect(241, 189 + oy, 7, 1, GREY);
+
+  // volant: tenký věnec, nahoře široký střed s chromovým štítkem, dvě ramena šikmo dolů
+  const rot = p.steerVis * CAR.wheelTurn, cs = Math.cos(rot), sn = Math.sin(rot);
+  const wx = 160, wy = 196 + oy, R = 70;
+  for (let y = Math.max(0, wy - R); y <= Math.min(H - 1, wy + R); y++) {
+    for (let x = Math.max(0, wx - R); x <= Math.min(W - 1, wx + R); x++) {
+      const dx = x - wx + 0.5, dy = y - wy + 0.5, d = Math.hypot(dx, dy);
+      if (d > R) continue;
+      const ux = dx * cs + dy * sn, uy = -dx * sn + dy * cs;
+      let c = -1;
+      if (d >= R - 6) {
+        c = d > R - 2 && uy < 0 ? ASPH : (d < R - 5 ? ASPH_D : BLACK);
+      } else {
+        const top = -16 + (ux / 50) * (ux / 50) * 8;
+        const inPad = uy >= top && uy < 10 && Math.abs(ux) < 52 - Math.max(0, uy) * 1.3;
+        const inSpoke = distSeg(Math.abs(ux), uy, 32, 4, 52, 46) < 6;
+        if (inPad || inSpoke) {
+          if (inPad && uy > -10 && uy < -5 && Math.abs(ux) < 13) c = (Math.abs(ux) > 12 || uy < -9 || uy > -6) ? GREY : (grain(x, y, 6) ? WHITE : ASPH);
+          else if (inPad && uy < top + 1.5) c = ASPH;
+          else c = grain(x, y, 4) ? BLACK : ASPH_D;
+        }
+      }
+      if (c >= 0) buf[y * W + x] = c;
+    }
+  }
+
+  // strop, sluneční clony, vnitřní zrcátko a vonný stromeček
+  fillPoly([0, 0, 320, 0, 320, 20, 250, 14, 70, 14, 0, 20], ASPH_D, BLACK, 5);
+  fillPoly([22, 15, 116, 14, 114, 24, 28, 27], ASPH, ASPH_D, 6);
+  fillPoly([204, 14, 298, 15, 292, 27, 206, 24], ASPH, ASPH_D, 6);
+  rect(30, 23, 82, 1, ASPH_D); rect(208, 23, 82, 1, ASPH_D);
+  rect(159, 13, 3, 3, BLACK);
+  rect(120, 15, 80, 15, BLACK);
+  drawMirror(122, 17, 76, 11, 0);
+  // boční zrcátko na dveřích řidiče (vlevo)
+  bar(30, 116 + oy, 44, 112 + oy, 3, BLACK);
+  rect(2, 100 + oy, 32, 22, BLACK);
+  rect(3, 101 + oy, 30, 20, ASPH_D);
+  drawMirror(4, 102 + oy, 28, 18, -1);
+  const sw = -p.steerVis * 5 + Math.sin(now / 420) * 1.2;
+  for (let k = 0; k < 8; k++) rect(Math.round(160 + sw * k / 24), 30 + k, 1, 1, WHITE);
+  const TREE = ['...2...', '..222..', '.21222.', '..222..', '.22122.', '2222222', '..222..', '...2...'];
+  TREE.forEach((row, ry) => {
+    const ox = Math.round(160 + sw * (8 + ry * 2) / 24) - 7;
+    for (let k = 0; k < 7; k++) if (row[k] !== '.') rect(ox + k * 2, 38 + ry * 2, 2, 2, row[k] === '2' ? TREE_G : TREE_D);
+  });
+}
+
+function fmtTime(t) {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+
+const ascii = t => t.toUpperCase();
+function centered(t, y, c, sc = 1) { text(t, Math.round(CX - textW(t, sc) / 2), y, c, sc); }
+function panel(x, y, w, h) { rect(x, y, w, h, BLACK); rect(x, y, w, 1, GREY); rect(x, y + h - 1, w, 1, GREY); }
+
+function drawRefuelScreen(now) {
+  // stojan zblízka: SAMOOBSLUHA, počítadlo Kčs a litrů, pruh s druhem paliva
+  const x = 96, y = 22;
+  rect(x - 4, y - 2, 136, 156, BLACK, NAVY, 4);
+  rect(x + 20, y, 88, 9, GREY); text('SAMOOBSLUHA', x + 22, y + 2, BLACK, 1, null);
+  rect(x + 8, y + 10, 112, 120, WHITE);
+  rect(x + 8, y + 10, 4, 120, ASPH, WHITE, 6);
+  rect(x + 18, y + 18, 92, 40, BLACK);
+  text('KČS', x + 22, y + 22, GREY, 1, null);
+  text(refuel.kcs.toFixed(2).padStart(7, ' '), x + 46, y + 21, WHITE, 2, null);
+  text('LITRŮ', x + 22, y + 40, GREY, 1, null);
+  text(refuel.liters.toFixed(1).padStart(6, ' '), x + 54, y + 39, WHITE, 2, null);
+  rect(x + 8, y + 64, 112, 18, RED);
+  centered(FUELS[refuel.type].name, y + 68, WHITE, 2);
+  text('CENA ' + FUELS[refuel.type].price.toFixed(2) + ' KČS/L', x + 22, y + 88, BLACK, 1, null);
+  text('KOUŘENÍ ZAKÁZÁNO', x + 30, y + 98, RED, 1, null);
+  // stav nádrže
+  text('NÁDRŽ', x + 14, y + 110, BLACK, 1, null);
+  rect(x + 38, y + 109, 74, 7, BLACK);
+  rect(x + 39, y + 110, Math.round(72 * cockpit.fuel), 5, cockpit.fuel < 0.12 ? RED : LGREEN);
+  // ovládání
+  panel(4, 178, W - 8, 20);
+  const full = cockpit.fuel >= 1;
+  centered(full ? 'PLNÁ NÁDRŽ - ODJÍŽDÍŠ' : 'TANKUJE SE...   T DRUH PALIVA   V VODA DO CHLADIČE', 181, full ? LGREEN : WHITE);
+  centered('ENTER / ŠIPKA NAHORU = ODJEĎ HNED', 189, YELLOW);
+  if (passedWhileFueling) {
+    const t = 'PROJELO TĚ ' + passedWhileFueling + ' AUT';
+    panel(CX - textW(t) / 2 - 6, 166, textW(t) + 12, 9); centered(t, 168, RED);
+  }
+}
+
+// příslušník VB s plácačkou (dvě fáze chůze)
+const VB_MAN = [
+  ['..000..', '.aaaaa.', '..fff..', '..fff..', '.5ab5.c', '5555.bc', '5.55.5b', '5.55.5.', 'f.bbb..', '..555..', '..5.5..', '..5.5..', '..5.5..', '..5.5..', '.00.00.'],
+  ['..000..', '.aaaaa.', '..fff..', '..fff..', '.5ab5.c', '5555.bc', '5.55.5b', '5.55.5.', 'f.bbb..', '..555..', '..5.5..', '.5...5.', '.5...5.', '5.....5', '00...00'],
+].map(r => sprite(r, 0.12));
+function drawOfficer() {
+  if (state !== 'fine' || fineT < 1.2) return;
+  // od dveří VB (vlevo před tebou) k tvému oknu
+  const k = clamp((fineT - 1.2) / 2.6, 0, 1), p = player;
+  const s = police.s - 1 + (p.s + 2.2 - police.s + 1) * k, d = (police.d - 1.1) + ((p.d - 1.5) - (police.d - 1.1)) * k;
+  const t = trackAt(s), c = toCam(t.x + Math.cos(t.h) * d, t.y, t.z - Math.sin(t.h) * d);
+  const fr = k < 1 ? Math.floor(fineT * 4) % 2 : 0;
+  drawSprite(VB_MAN[fr], c[0], c[1], c[2], 0);
+}
+
+// pokutový blok VB: vyjede zespodu, po chvíli dopadne razítko
+function drawFineTicket() {
+  if (fineT < FINE_SCENE) {
+    if (Math.floor(fineT * 3) % 2 === 0 || fineT > 1.5) { panel(CX - 70, 14, 140, 11); centered('STŮJ! KONTROLA VB', 17, 28); }
+    return;
+  }
+  const t = fineT - FINE_SCENE, slide = Math.min(1, t / 0.7), x = 84, y = Math.round(200 - slide * 168), w = 152, h = 104;
+  panel(4, 12, W - 8, 16);
+  centered('ZASTAVILA TĚ VB - DOKLADY PROSÍM', 15, 28);
+  centered(police.reason === 'BOURACKA' ? 'DOPRAVNÍ NEHODA' : 'PŘEKROČENÍ RYCHLOSTI V OBCI', 22, WHITE);
+  rect(x + 3, y + 3, w, h, BLACK);                               // stín
+  rect(x, y, w, h, WHITE, HAZE, 3);                              // zažloutlý papír
+  rect(x + 3, y + 3, w - 6, 1, BLACK); rect(x + 3, y + h - 4, w - 6, 1, BLACK);
+  rect(x + 3, y + 3, 1, h - 6, BLACK); rect(x + w - 4, y + 3, 1, h - 6, BLACK);
+  rect(x + 5, y + 5, w - 10, 1, BLACK);
+  for (let k = 0; k < w; k += 4) rect(x + k, y + h - 1, 2, 1, HAZE);   // perforace
+  const T = (s, yy, c = BLACK, sc = 1) => text(s, Math.round(x + w / 2 - textW(s, sc) / 2), y + yy, c, sc, null);
+  T('POKUTOVÝ BLOK', 12, BLACK, 2);
+  T('VEŘEJNÁ BEZPEČNOST', 28);
+  T('10 KČS', 40, RED, 3);
+  T('SÉRIE A/80   Č. ' + String(104733 + fines * 17).padStart(6, '0'), 64);
+  T('ZAPLACENO NA MÍSTĚ', 74);
+  rect(x + 12, y + 92, 50, 1, BLACK);                            // podpis
+  for (let k = 0; k < 40; k++) rect(x + 14 + k, y + 88 + Math.round(Math.sin(k * 0.9) * 2), 1, 1, NAVY);
+  text('PODPIS', x + 12, y + 95, ASPH, 1, null);
+  if (t > 2) {                                                   // razítko
+    const cx = x + w - 34, cy = y + 88;
+    for (let yy = -12; yy <= 12; yy++) for (let xx = -12; xx <= 12; xx++) {
+      const d = Math.hypot(xx, yy);
+      if ((d > 10 && d < 12) && BAYER[((cy + yy & 3) << 2) | (cx + xx & 3)] < 11) buf[(cy + yy) * W + cx + xx] = 27;
+    }
+    text('VB', cx - 7, cy - 4, 27, 2, null);
+  }
+  centered('ZDRŽENÍ ' + Math.max(0, Math.ceil(8 - t)) + ' S', 188, YELLOW);
+}
+
+// nápověda ovládání (F1), hra stojí
+function drawHelp() {
+  rect(16, 14, W - 32, 172, BLACK);
+  rect(16, 14, W - 32, 1, GREY); rect(16, 185, W - 32, 1, GREY);
+  centered('NÁPOVĚDA - OVLÁDÁNÍ ŠKODY 120', 20, YELLOW);
+  const L = [
+    ['ŠIPKY / WASD', 'PLYN, BRZDA, ZATÁČENÍ'],
+    ['K (DRŽET)', 'STARTÉR - DRŽ, DOKUD MOTOR NECHYTNE'],
+    ['C', 'SYTIČ - NA STUDENÝ MOTOR, PAK VYPNI'],
+    ['B', 'RUČNÍ BRZDA - NA STARTU JE ZATAŽENÁ!'],
+    ['H', 'TOPENÍ NAPLNO - CHLADÍ MOTOR'],
+    ['Q / E', 'LEVÝ / PRAVÝ BLINKR'],
+    ['MEZERNÍK', 'HOUKAČKA - SOUPEŘ PŘED TEBOU UHNE'],
+    ['X / Z', 'STĚRAČE (VYP-CYKLOVAČ-POMALU-RYCHLE) / OSTŘIKOVAČ'],
+    ['V', 'DOLÍT VODU - U PUMPY, NEBO STŮJ (KANYSTR 2×)'],
+    ['L / M', 'SVĚTLA / ZVUK'],
+    ['ESC', 'MENU'],
+  ];
+  L.forEach(([k, v], i) => { text(k, 26, 34 + i * 9, LGREEN, 1, null); text(v, 92, 34 + i * 9, WHITE, 1, null); });
+  const T = ['BENZINKA: ZPOMAL POD 35 KM/H, AUTO ZASTAVÍ A TANKUJE SAMO.',
+             'MOTOR VAŘÍ: UBER PLYN, PUSŤ TOPENÍ (H), DOLIJ VODU (V) NA PUMPĚ.',
+             'V OBCI MAX 60 KM/H - JINAK TĚ HONÍ VB.',
+             'DO DALŠÍHO KOLA POSTUPUJEŠ Z 1. AŽ 3. MÍSTA.'];
+  T.forEach((t, i) => text(t, 26, 132 + i * 9, GREY, 1, null));
+  centered('F1 = ZAVŘÍT', 174, YELLOW);
+}
+
+function drawHud(now) {
+  const p = player;
+  const lap = clamp(Math.floor(p.s / L) + 1, 1, LAPS);
+  let pos = 1;
+  for (const o of opps) if (o.s > p.s) pos++;
+  rect(0, 0, W, 9, BLACK, NAVY, 8);
+  if (state === 'menu' && !STILL) {
+    text(ascii(ENV.name || ''), 4, 2, WHITE);
+  } else {
+    text('KOLO ' + lap + '/' + LAPS, 4, 2, WHITE);
+    const tt = 'CAS ' + fmtTime(raceTime);
+    text(tt, CX - textW(tt) / 2, 2, YELLOW);
+  }
+  const ps = 'POZICE ' + pos + '/' + (opps.length + 1);
+  text(ps, W - 4 - textW(ps), 2, WHITE);
+  const blink = Math.floor(now / 500) % 2 === 0;
+  if (helpOpen) { drawHelp(); return; }
+
+  if (STILL && !Q.has('state')) return;
+  if (state === 'menu') {
+    panel(40, 44, 240, 76);
+    centered('OKRUH 88', 50, YELLOW, 3);
+    centered('ŠKODA 120 - ' + ascii(ENV.name || ''), 70, WHITE);
+    centered('< LAK: ' + ascii(PAINTS[PAINT_ID][0]) + ' >', 82, LGREEN);
+    centered('E = PROSTŘEDÍ', 92, GREY);
+    if (blink) centered('ENTER = START', 104, YELLOW);
+    centered('F1 = NÁPOVĚDA', 112, GREY);
+    panel(4, 178, W - 8, 20);
+    centered('ŠIPKY JÍZDA  K STARTÉR  C SYTIČ  B RUČNÍ BRZDA', 181, WHITE);
+    centered('H TOPENÍ  Q/E BLINKR  MEZERNÍK HOUKAČKA  M ZVUK', 189, GREY);
+    return;
+  }
+  if (state === 'countdown') {
+    const n = 3 - Math.floor(stateT);
+    centered(n > 0 ? String(n) : 'START', 40, YELLOW, 4);
+    centered('F1 = NÁPOVĚDA K OVLÁDÁNÍ', 74, WHITE);
+  }
+  if ((state === 'race' || state === 'countdown') && !p.running) {
+    const t = cockpit.waterTemp > 0.97 ? 'MOTOR SE PREHRAL - NECH VYCHLADNOUT' :
+              cockpit.fuel <= 0 ? 'PRAZDNA NADRZ' :
+              cockpit.battery < 0.1 ? 'VYBITA BATERIE - CEKEJ' :
+              p.crank > 0 ? 'STARTUJU...' : 'DRZ K = STARTER' + (ENV.season === 'zima' && !p.choke ? '  (C = SYTIC)' : '');
+    panel(CX - textW(t) / 2 - 6, 64, textW(t) + 12, 11); centered(t, 67, p.crank > 0 ? YELLOW : WHITE);
+  } else if (state === 'race') {
+    const pr = mod(p.s - PUMP_S + L / 2, L) - L / 2;
+    if (pr > -450 && pr < -30 && cockpit.fuel < 0.9) {
+      const t = 'BENZINKA ' + Math.round(-pr / 10) * 10 + ' M - ZPOMAL POD 35';
+      panel(CX - textW(t) / 2 - 6, 88, textW(t) + 12, 9); centered(t, 90, p.v * 3.6 < 35 ? LGREEN : YELLOW);
+    } else if (pr >= -30 && pr < 20 && cockpit.fuel < 0.9 && p.v * 3.6 >= 35) {
+      panel(CX - 50, 88, 100, 9); centered('BRZDI - PUMPA!', 90, RED);
+    }
+    if (police.state === 'chase') {
+      const gap = Math.round(p.s - police.s);
+      const t = gap > 0 ? 'VB TE HONI! ' + gap + ' M ZA TEBOU' : 'VB TE HONI!';
+      panel(CX - textW(t) / 2 - 6, 40, textW(t) + 12, 9); centered(t, 42, blink ? 28 : WHITE);
+    }
+    const inV = VILLAGE_AT && VILLAGE_AT[Math.floor(mod(p.s, L) / DS) % N] >= 0;
+    if (inV) { panel(W - 52, 12, 48, 9); text('OBEC 60', W - 48, 14, p.v * 3.6 > 62 ? RED : WHITE); }
+    if (wiper.mode || rain > 0.2 || snow > 0.2) { const t = 'STĚRAČE: ' + WIPER_MODES[wiper.mode]; panel(4, 12, textW(t) + 8, 9); text(t, 8, 14, wiper.mode ? LGREEN : GREY); }
+    if (p.v < 0.5 && cockpit.waterTemp > 0.6) {
+      const t = kanystr > 0 ? (keys.KeyV ? 'DOLÉVÁŠ VODU...' : 'DRŽ V = DOLÍT VODU (KANYSTR ' + kanystr + '×)') : 'KANYSTR JE PRÁZDNÝ - DOPLNÍŠ NA PUMPĚ';
+      panel(CX - textW(t) / 2 - 6, 100, textW(t) + 12, 9); centered(t, 102, kanystr > 0 ? LGREEN : RED);
+    }
+    if (p.handbrake && p.v > 2 && !blink) { panel(CX - 60, 52, 120, 9); centered('RUCNI BRZDA! (B)', 54, RED); }
+    if (cockpit.waterTemp > 0.85 && blink) { panel(CX - 50, 64, 100, 11); centered('MOTOR VARI!', 67, RED); }
+    else if (cockpit.fuel < 0.12 && blink) { panel(CX - 50, 64, 100, 11); centered('REZERVA', 67, ORANGE); }
+    if (p.choke && cockpit.waterTemp > 0.45 && !blink) { panel(CX - 60, 76, 120, 9); centered('VYPNI SYTIC (C)', 78, YELLOW); }
+  }
+  if (state === 'refuel') drawRefuelScreen(now);
+  if (state === 'fine') drawFineTicket();
+  if (state === 'finish') {
+    const ok = finishPos <= GOAL_POS;
+    panel(50, 40, 220, 60);
+    centered('CIL!', 46, YELLOW, 2);
+    centered(finishPos + '. MISTO   ' + fmtTime(finished), 62, WHITE);
+    centered(ok ? 'POSTUPUJES DAL' : 'NEPOSTUPUJES - POTREBA ' + GOAL_POS + '. MISTO', 74, ok ? LGREEN : RED);
+    if (blink) centered('ENTER = ZNOVU   ESC = MENU', 88, GREY);
+  }
+  if (state === 'over') {
+    panel(50, 40, 220, 50);
+    centered('KONEC ZAVODU', 46, RED, 2);
+    centered(overReason, 62, WHITE);
+    if (blink) centered('ENTER = ZNOVU   ESC = MENU', 76, GREY);
+  }
+}
+
+function render(now) {
+  const p = player;
+  const tr = trackAt(p.s);
+  const h = tr.h + p.ry;
+  cam.unwrapped += wrapAng(h - cam.h);
+  cam.h = h;
+  cam.cos = Math.cos(h); cam.sin = Math.sin(h);
+  cam.x = tr.x + Math.cos(tr.h) * p.d;
+  cam.z = tr.z - Math.sin(tr.h) * p.d;
+  cam.y = tr.y + CAR.eye + shake * 0.03;
+  hor = HOR0 + pitch * FY + shake;
+
+  const ly = ENV.layers || [[BLUE, HAZE, 9], [DGREEN, BLUE, 5], [DGREEN, DGREEN, 0]];
+  drawSky();
+  if (ENV.stars) drawStars(); else drawClouds();
+  if (RURAL) {
+    drawLayer(CONES, 0.45, 0.55, BLUE, HAZE, 10);
+    drawFieldHills(MT_MID, 0.7, 0.8);
+    drawImgLayer(NEAR_IMG, 1.0, 1.0);
+  } else {
+    drawLayer(MT_FAR, 0.45, 0.55, ly[0][0], ly[0][1], ly[0][2], ENV.noCap ? undefined : WHITE, 3);
+    drawLayer(MT_MID, 0.7, 0.8, ly[1][0], ly[1][1], ly[1][2]);
+    if (ENV.city) drawCity(0.85, 0.9);
+    drawLayer(MT_NEAR, 1.0, 1.0, ly[2][0], ly[2][1], ly[2][2]);
+  }
+  drawGround();
+  drawWorld();
+  drawOfficer();
+  (CAR_ID === 'skoda' ? drawCockpitSkoda : drawCockpitF1)(Math.round(-shake * 0.6));
+  drawHud(now);
+
+  const flash = (police.state === 'chase' || police.state === 'stopping') && Math.floor(performance.now() / 180) % 2 === 0;
+  pal[27] = hexToAbgr(flash ? '#6c8cff' : '#1c2a8a'); pal[28] = hexToAbgr('#9cb4ff');
+  for (let i = 0; i < W * H; i++) out[i] = pal[buf[i]];
+  ctx.putImageData(img, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Smyčka (fyzika 60 Hz, vykreslení podle obrazovky)
+// ---------------------------------------------------------------------------
+function resize() {
+  const s = Math.max(1, Math.min(innerWidth / 320, innerHeight / 240));
+  cv.style.width = Math.floor(320 * s) + 'px';
+  cv.style.height = Math.floor(240 * s) + 'px'; // DOS pixely nejsou čtvercové (320×200 → 4:3)
+}
+addEventListener('resize', resize);
+resize();
+
+if (STILL) {
+  // statický snímek: autopilot dojede na zvolené místo trati, pak se obraz zmrazí
+  const s0 = Q.has('sf') ? +Q.get('sf') * L : (+Q.get('s') || 0);
+  player.s = s0; player.v = targetSpeed(s0, 20) * 0.9; player.d = RURAL ? 1.8 : 1.5;
+  player.running = true;
+  opps.forEach((o, k) => { o.s = s0 + (+Q.get('gap') || 30) + k * 40; o.v = player.v * 0.85; if (RURAL) o.d = Math.sign(o.d) * 1.8; });
+  for (let k = 0; k < 150; k++) update(1 / 60);
+  opps.forEach((o, k) => { o.s = player.s + (+Q.get('gap') || 30) + k * 40; });
+  raceTime = 83.4 + s0 / 60;
+  if (Q.has('temp')) { demo = false; cockpit.waterTemp = +Q.get('temp'); for (let k = 0; k < 90; k++) updateSteam(1 / 60); demo = true; }
+  if (Q.has('fuel')) cockpit.fuel = +Q.get('fuel');
+  if (Q.has('boil')) { opps[0].boil = 10; opps[0].d = Math.sign(opps[0].laneD) * (ROAD_W / 2 + 1.2); opps[0].s = player.s + (+Q.get('boil') || 25); }
+  if (Q.has('behind')) opps.forEach((o, k) => { o.s = player.s - (+Q.get('behind') || 8) - k * 9; o.d = k % 2 ? -1.8 : 1.8; });
+  if (Q.has('yaw')) { opps[0].yaw = +Q.get('yaw'); opps[1].yaw = -(+Q.get('yaw')) * 0.5; }
+  if (Q.has('vb')) { const g = +Q.get('vb'); police.state = g < 0 ? 'chase' : 'parked'; police.s = player.s + g; police.d = g < 0 ? 1.8 : ROAD_W / 2 + 1.6; police.yaw = +(Q.get('vbyaw') || 0); }
+  if (Q.get('state') === 'refuel') { state = 'refuel'; refuel.liters = 17.4; refuel.kcs = 139.2; passedWhileFueling = 2; }
+  if (Q.get('state') === 'start') { state = 'race'; player.running = false; player.v = 0; }
+  if (Q.get('state') === 'menu') { state = 'menu'; }
+  if (Q.has('help')) helpOpen = true;
+  if (Q.has('rain')) { raceTime = 75; demo = false; wiper.mode = +Q.get('rain') || 0; wiper.phase = 0.3; for (let k = 0; k < 400; k++) { updateWeather(1 / 60); } }
+  if (Q.get('state') === 'fine') { state = 'fine'; fineT = +(Q.get('ft') || 7); police.reason = 'RYCHLOST'; police.state = 'stopping'; police.s = player.s + 14; police.d = player.d - 0.8; police.yaw = 0.35; }
+  render(0);
+}
+let last = performance.now(), accT = 0;
+function frame(now) {
+  accT += Math.min(0.1, (now - last) / 1000);
+  last = now;
+  while (accT >= 1 / 60) { if (!helpOpen) update(1 / 60); accT -= 1 / 60; }
+  render(now);
+  audioUpdate();
+  requestAnimationFrame(frame);
+}
+if (SIM) {
+  setState('countdown'); resetRace(); player.running = true;
+  let tt = 0;
+  for (let k = 0; k < 60 * 600 && state !== 'finish' && state !== 'over'; k++) {
+    update(1 / 60); tt += 1 / 60;
+    if (state === 'refuel') setState('race');
+    if (Q.has('vbtest') && k === 600) startChase('TEST');
+    if (state === 'fine' && k % 60 === 0) console.log('SIM POKUTA t=' + tt.toFixed(0) + ' fines=' + fines);
+    if (k % (60 * 20) === 0) console.log('SIM t=' + tt.toFixed(0) + ' kolo=' + (1 + Math.floor(player.s / L)) + ' v=' + (player.v * 3.6).toFixed(0) +
+      ' temp=' + cockpit.waterTemp.toFixed(2) + ' fuel=' + cockpit.fuel.toFixed(2) + ' running=' + player.running +
+      ' opp_temp=' + opps.map(o => o.temp.toFixed(2) + (o.boil ? '*' : '')).join(',') + ' opp_s=' + opps.map(o => Math.round(o.s) + '/' + Math.round(o.v * 3.6) + '/' + o.startDelay.toFixed(1)).join(','));
+  }
+  console.log('SIM KONEC ' + state + ' ' + overReason + ' t=' + tt.toFixed(0) + ' pos=' + finishPos + ' L=' + L.toFixed(0));
+} else if (!STILL) requestAnimationFrame(frame);
+</script>
+</body>
+</html>
